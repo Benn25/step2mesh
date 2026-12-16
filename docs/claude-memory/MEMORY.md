@@ -1,0 +1,12 @@
+- **Start here:** the project now has a `CLAUDE.md` at its root with the full handoff — caveats, layout, the watertight regression command, and what is still to do. Read it before touching `tessellate.py`.
+- [Blender USD import & instancing](blender-usd-import-instancing.md) — importer never makes linked duplicates; the recipe that gets empties + shared mesh data anyway.
+- [OCCT watertight tessellation](occt-watertight-tessellation.md) — welding, faceVarying normals for sharpness, and the stale-triangulation trap that kills coarsening.
+- [Converter toolchain & Blender paths](step-fbx-converter-env.md) — venv/Python 3.12, cadquery-ocp + usd-core, portable Blender locations.
+- [GUI concurrency & loading](gui-concurrency-and-loading.md) — one tessellation worker at a time; STEP loading needs a subprocess, not a thread.
+- [Benn's real STEP files](benn-real-step-files.md) — his SolidWorks exports are flattened surface models; what to check in a new sample.
+- [Structured tessellation](structured-tessellation.md) — axis-aligned grids on cylinders/cones; only safe on full revolutions.
+- [Quads & colour modes](quads-and-colour-modes.md) — polygon meshes, per-face material slots, component/part colouring.
+- [Mesh repair & Japanese names](mesh-repair-and-names.md) — OCCT's under-meshed slivers and fillet overshoot; mojibake and UTF-8 prim names.
+- [Viewport picking & tree editing](viewport-picking-and-editing.md) — Qt-level picking (VTK observers can't see the release); reparenting maths.
+- [Per-part quality & B-spline edges](per-part-quality-and-bsplines.md) — quality levels + mesh cache; why circular holes divide unevenly.
+- [Parallel tessellation & Qt pitfalls](parallel-and-qt-pitfalls.md) — 4x on processes; the drag-drop crash and why its error message lies.
