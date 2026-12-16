@@ -30,6 +30,14 @@ Blender (portable, not on PATH):
 (4.5 was removed in December 2026. The Blender spikes fall back to the newest
 LTS; `blender_units` and `multi_material` pass on 5.2.5.)
 
+**Two machines, one repo** (https://github.com/Benn25/step2mesh). Since
+2026-12-16 the PRIMARY checkout is `D:\Working\programming\my apps\Step2Mesh`,
+committing as the repo owner `Benn25`; the original PC (`H:\Working\...`,
+commits as `bennXeffect`) is a collaborator. Pull before working, push when
+done. Blender there lives in `C:\no install progs\blender foundation\stable`;
+the spikes find it on either PC through `spikes/_blender.py` (or set
+`STEPUSD_BLENDER_DIR`). Never hard-code a Blender path in a spike again.
+
 ## The one rule
 
 **A closed solid must never export as a non-watertight mesh.** This outranks

@@ -166,9 +166,9 @@ def main():
 
     # ---- Blender: origins on the axis, one shareable geometry per group ----
     import glob, json, subprocess
-    bdir = r"C:\no install prog\blender\stable"
-    bl = (sorted(glob.glob(bdir + r"\blender-*-lts*\blender.exe"))[-1:]
-          or sorted(glob.glob(bdir + r"\blender-*\blender.exe"))[-1:])
+    sys.path.insert(0, os.path.join(ROOT, "spikes"))
+    from _blender import find_blender
+    bl = [b for b in [find_blender(prefer_45=False)] if b]
     if not bl:
         print("  (no Blender found; skipping the Blender half)")
     else:

@@ -36,11 +36,9 @@ OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "out")
 STEP = os.path.join(OUT, "multicolor.step")
 # 4.5 LTS is what the importer was first verified on; fall back to the newest
 # LTS, then anything, so the test does not silently skip after an upgrade
-_BL = r"C:\no install prog\blender\stable"
-BLENDER = next(iter(
-    sorted(glob.glob(_BL + r"\blender-4.5*\blender.exe"))
-    or sorted(glob.glob(_BL + r"\blender-*-lts*\blender.exe"))[-1:]
-    or sorted(glob.glob(_BL + r"\blender-*\blender.exe"))[-1:]), None)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _blender import find_blender
+BLENDER = find_blender()
 
 PROBE = '''
 import bpy, sys, json, collections
