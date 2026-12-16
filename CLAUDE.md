@@ -1779,6 +1779,265 @@ path whose output is only invalid after welding poisons the WHOLE body, because
 the cascade's granularity is the body. Every such path needs its own fallback
 step, or one bad face silently costs a hundred good ones.
 
+### Trimmed cones and cylinders: `_wander_rows` and `_patch_rows`
+
+Benn, 2026-12-17: "the biggest problem I still spent quite some time on ... is
+the cones and partial cones. the meshing is always completely erratic with super
+long triangles." Measured on the SKF motor housing (`SKF-200S_くし刃タイプ.step`,
+COMPOUND body 14, GUI defaults 0.3/30/min 0.5/aspect 8): **78 of its 135 cone
+faces** declined the ruled grid with `boundary wanders` and went to OCCT's
+Delaunay, worst triangle 28,000:1. The ruled grid wanted each rim at ONE v; a cone
+cut by other geometry never has that.
+
+It does not need it. A line of constant u on a cone or cylinder is a straight
+generatrix, so any point on it is exactly on the surface. Two new paths, both
+reached only from the `boundary wanders` exit (natural reading, no edge
+alignment, `MeshParams.wander_rims`, ON):
+
+- **`_wander_rows`, full revolution.** The boundary minus the seam must be two
+  open chains, each a single-valued graph v = g(u) from umin to umax. Columns
+  are generatrices -- the CLEAN rim's own nodes when one rim is an iso-line
+  (so that strip is all quads), else uniform + snapped to the denser rim --
+  never coarser than deflection/angle allow at the band's largest radius. Row k
+  sits at g_bot(u) + t_k (g_top(u) - g_bot(u)). Rows are then ADDED until the
+  cell diagonals pass the sag gate (as `_ruled_rows` does): the strip against
+  the cut rim is all diagonals, and face 302's 10 mm strip bowed 0.39 mm
+  against 0.3 asked until it was split.
+- **`_patch_rows`, partial face.** The housing's fins cut the cone into narrow
+  strips whose SIDES are fin walls (B-splines), not generatrices. The boundary
+  loop is split by direction into rim / side / rim / side (an edge is "rim" if
+  it spans more millimetres round the axis than along it), rows are anchored on
+  the side nodes and laid by Coons interpolation in UV, and the ladder advances
+  by normalised position along each row -- a 4th element on every row entry
+  `(u, node_or_None, v, s)` -- because the two rims of a slanted strip may share
+  no u at all. Equal node counts pair index to index (corner to corner, no
+  phase to be out of). No side nodes: one span, rim to rim.
+
+Three things around them had to change, and each was found by measurement:
+
+1. **The rim's own segments must not be judged for sag.** `_max_chord_sag`
+   measures from the UV midpoint, which is ON the curve only for an iso-line
+   rim. A cut rim's segments are OCCT's, identical in every candidate, and the
+   metric overstated them (face 302: 0.346 vs 0.3). `_rim_segments(rows)` lists
+   them (and a patch's two sides) for `skip=`.
+2. **Patches are judged on slivers, not iso-alignment** (`_sliver_share`, share
+   of polygons with a corner under 15 degrees). A slanted strip can never align
+   with u/v, while OCCT's diagonals -- turned toward u = const by
+   `_flip_toward_axis` -- do: three clean quads on face 470 lost 0.37 to 0.45
+   against six triangles, one of them 3,567:1. Closed bands keep the original
+   judge, which they win (302: 0.83 vs 0.47).
+3. **`_cone_fan` takes a rim made of several edges.** Drill points whose rim is
+   two half circles (faces 388/391) were refused ("not an apex cap") and OCCT's
+   mesh there holds zero-area triangles -- three collinear nodes down a
+   generatrix, aspect 1e17. Rim nodes are now merged from every edge and sorted
+   by u. The step debugger also labels the fan correctly now (it used to keep
+   the earlier "ruled lost to plain").
+
+Cascade: `wander_fallbacks` (drop just these paths) is tried right after the cone
+fan's step, so a fault costs those faces, not every grid on the body.
+
+Body 14 after: 53 cone faces on the new paths (19 closed, 34 patches), first pass
+open=0 nonman=0 wind=0; face 302 228 polys worst 962:1 -> 300 polys (276 quads)
+worst 2.9:1; the tapered pins worst 28,224:1 -> ~355:1; face 470 a sliver fan ->
+3 quads. Still declined on body 14: 12 strips with side nodes on ONE side only,
+8 whose sides are too lopsided, 5 that are not four-sided, and 12 old-path
+"ends do not correspond" bands. Planes beside them still carry OCCT's long
+triangles -- a separate problem.
+
+Whole SKF model, GUI defaults, cone faces, HEAD -> cones-only version: quads 78.7
+-> 86.2%, slivers (<15 deg) 16.1 -> 9.4%, >20:1 4.5 -> 1.9%, polygons +0.7%. The
+five-pair watertight sweep is IDENTICAL (same 1 / 7 known winding bodies at
+0.25/18 and 0.08/12, door/COMPOUND, all open=0), sag unchanged.
+
+### ...then every curved surface, fillets always laddered, and no added kinks
+
+Same day, Benn: "the fillets have to always be properly topologized, like
+ladders, regular and with rectangular quads, always", and then, about the
+organic B-spline faces inside COMPOUND body 1: "the goal is rendering in blender,
+so weird normal kink should be avoided at all cost ... vertex very close to a non
+related edge ... creates 'kinked normal' in render (like a small dark spot)".
+
+- **Any curved surface, either reading.** `_wander_rows` / `_patch_rows` take
+  tori, B-splines, Bezier, revolution and extrusion surfaces as well (cones and
+  cylinders stay natural-reading only, so their columns are generatrices).
+  `val(u, v)` swaps for the transposed reading; rim/side classification uses
+  |dS/du| du vs |dS/dv| dv; the column step comes from `_u_step` (exact circle
+  for cone/cylinder, `_spans_along` in 8 pieces otherwise -- a closed band read
+  as one piece is a zero-length chord and returns 1). 81 fillets moved off OCCT
+  ("not a ruled surface" was their only exit).
+- **Fillets skip the score** (`_must_ladder`): a blend by `_fillet_of` (r <= 8,
+  along >= 2x across), not a full cylinder (a pin is not a fillet, and tall
+  cylinders are the one measured case where OCCT's strips beat a forced grid),
+  wins as soon as it passes the sag AND kink gates.
+- **Kink gate, hard, every structured candidate** (`_kinks`): polygons with a
+  corner over 160 deg (a vertex almost on an unrelated edge) or under 5 deg (a
+  needle), counted in 3D on the face; the grid may not have MORE than OCCT's own
+  mesh of that face. Planes are not judged -- a plane's normals are all equal, so
+  nothing on it can shade as a dark spot.
+
+Kinks (>160 or <5 deg) on CURVED faces, whole SKF model, GUI defaults, HEAD ->
+after the guards below (an earlier, unguarded build looked better -- cone 2275 ->
+907 -- but it was hiding folds): cone 2275 -> 1467, B-spline 1894 -> 1676,
+cylinder 1876 -> 1674, torus 3488 -> 3385, sphere 974 -> 975. Body 1 all faces:
+caps 2486 -> 2278, needles 1310 -> 1178. Cone faces model-wide: quads 78.7 ->
+82.9%, slivers 16.1 -> 11.3%, >20:1 4.5 -> 2.8%; polygons 125,757 -> 124,943.
+Fillets on OCCT: torus 48 -> 34 faces, B-spline 71 -> 65. Sweep (five pairs):
+open=0 everywhere, 0.08/12 the same 7 known winding bodies as HEAD, 0.25/18
+door#40 w4/n2 (HEAD w8/n4); sag unchanged.
+
+### What the sweep caught, and the guards it put in
+
+The first full sweep with curved surfaces enabled came back clean on holes and
+**270 winding errors on COMPOUND body 14 at 0.08/12** -- the original code had
+none. Two bugs, and the second is the kind the watertight check cannot see:
+
+- **A face with a hole, wrapped on both axes.** Face 1 is a whole torus (all four
+  boundary edges are seams) with a hole cut in it. Its only non-seam edges were
+  the HOLE's, `_band_closed` measured the u-range of those, called it partial,
+  and `_patch_rows` meshed the hole as if it were the face -- the torus was
+  gone, no edge was left open (everything else is seam), and only the winding
+  (the cap faced the wrong way against the neighbour) gave it away. Now: ONE
+  wire only, and a seam must agree with the rims (`seams contradict the rims`).
+- **Volume outranks winding in the cascade.** The face also flagged a surface
+  defect, so a `seam_split` candidate competed -- still using the new paths --
+  and won on volume error with 270 winding errors. The split now also gets a
+  `wander_rims=False` variant to compete on equal volume.
+
+Then two guards on the result itself, because "closed" is not "right":
+
+- **Area, one-sided, against the exact B-rep** (`_area_ok`): the rebuilt face
+  may come in UNDER the true area (chord sag, bounded by the angle limit) but
+  never more than 0.5% OVER. Worth knowing: OCCT's own triangulation is no
+  reference -- on body 14 face 302 it covers **23,192 mm2 of a 12,855 mm2 face**.
+  It folds over itself; that is the "erratic" mesh. The rebuild: 12,866.
+- **Folds** (`_folds`, ladder polygons wound against the majority in UV). The
+  tapered pins came out 5-7% OVER their area: where the cut rim swoops to within
+  2 mm of the ring, the u-ordered ladder stood a triangle on its head. `_ladder`
+  now takes `guard=True` for these rows only (ordinary ruled grids unchanged)
+  and swaps to the other diagonal when the u-step would fold; a closed band that
+  still folds gets a column under every cut-rim node, and declines if even that
+  folds. Ladder entries carry `(id, normal, key, u, v)` so the guard can see.
+
+### Strips are SOLVED, not walked (`_zip_strip`), and the options are gone
+
+`_ladder(guard=True)` (trimmed-rim rows only) keeps the u-ordered walk when it is
+clean, and otherwise re-solves the strip by dynamic programming over (i, j):
+every step advances the lower row, the upper row, or both as a quad where they
+share a column; every polygon must be wound the right way; the path chosen
+maximises the WORST corner, measured at true scale (rows carry `scale` =
+(su, sv) in the reading -- `_Rows`, a list subclass, so nothing else changed).
+Banded by key, so long strips stay near-linear.
+
+What it cannot fix, and why the SKF tapered pins (body 14 f375-f416) still go
+to OCCT: next to the cut rim, a row chord between two columns passes OVER a rim
+node that dips -- the strip outline crosses itself, so NO triangulation of it
+is valid (`_zip_strip` returns None). A column under every cut-rim node makes it
+valid but crowds the columns where the rim is steep: cells at 0.0-0.8 degrees,
+and the area/kink guards rightly refuse it. `_grid_trim` declines too ("patch
+unsound", the seam). **The right construction for these is Fusion's: rows that
+stay true iso-v rings (parallel to the clean rim) and are CLIPPED where the cut
+rim crosses them, with the seam handled -- not rows blended between the rims.**
+That is the next real job.
+
+**GUI options removed** (Benn: "if we can have a clean result each time, this
+option shouldnt be needed"): "Axis-aligned grid on cylinders/cones", "decide per
+face", "UV vs regularity", "Follow iso-lines on trimmed faces". `_params()` now
+leaves those MeshParams fields at their defaults (structured, auto_grid, bias
+0.5, no lattice/grid_trim); a preset's old `grid` / `iso` keys load and save but
+are ignored, and their columns are hidden in the preset dialog. Benn's own
+"no axis keeping" preset therefore now meshes structured like the rest. The
+fields stay: the cascade and `cli.py --no-grid` still use them.
+
+### Clipped rings for a cut full cone/cylinder (`_clipped_rings`)
+
+Benn: "go ahead with the clipped rings for the pins". The construction Fusion
+uses, in the lattice slot after `_cone_fan` (under `wander_rims`, so the
+cascade's wander step drops it too), for a full revolution with ONE clean rim
+and ONE cut rim that the blended rows could not take:
+
+- columns = the clean ring's nodes, deduped by 3D position (the seam is one
+  column; the patch wraps by index like `_cone_fan`);
+- levels every D = cell x min(grid_aspect, 2) along the (straight) generatrix;
+- a cell of level k exists between columns c and c+1 only if the cut rim stays
+  `CLIP_MARGIN` x D above its top over the interval WIDENED by `CLIP_PAD` (35%)
+  on each side, wrapping across the seam -- without the sideways clearance a
+  rim that drops along a generatrix 0.2 mm beside a column leaves a sliver
+  nothing can triangulate;
+- the cells are quads; the region between their "staircase" of tops and the cut
+  rim is ONE simple polygon in seam-unrolled true-scale (u, v), filled by
+  constrained Delaunay (`_cdt_fill`, scipy + `_recover_constraints`), with
+  interior points on the columns and half-columns where they clear the rim;
+- the seam's two closing edges leave column 0 from its TOP point (leaving lower
+  overlaps the column's own climb and the outline is not simple);
+- REFINEMENT: any edge the fill adds whose chord sags past the deviation gets a
+  point near its midpoint (nudged 2% toward the opposite corner -- exactly ON
+  the edge, constraint recovery could leave it degenerate and the same edge
+  survived every round) and the region is filled again, up to 10 rounds;
+- KINK RETRY: if the patch has more kinks than OCCT's mesh of the face, the grid
+  points in kinked polygons are dropped (cells beside them lowered, interior
+  points skipped) and the face is rebuilt, up to 8 times; refinement offers
+  alternative spots (2/15/30% toward the corner) so the two do not fight.
+
+Every gate stays: sound in index space, area one-sided against the exact B-rep
+(0.85x .. 1.005x), every added chord within the deviation, no more kinks AND no
+higher sliver share than OCCT's own mesh of the face.
+
+Two lessons, both found the hard way: an orientation test does not prove a
+strip fill is inside its strip (a diagonal can reach across a staircase climb),
+and angles in flattened (u, v) say nothing about how far a chord cuts inside --
+a triangle that looked fine there spanned 95 degrees of a 9 mm pin, 3 mm deep,
+and the face came out 3.4% OVER its true area. Check visibility, check chords.
+
+Result on the 16 SKF pins (body 14 f375-f416): **11/16 at the GUI defaults
+(0.3/30)**, 1/16 at 0.15/20, 0/16 at 0.6/20 and 0.08/12 -- the rest decline
+(mostly "fill sags" at fine settings, "more kinks than OCCT" at coarse ones)
+and keep OCCT's mesh exactly as before. Rendered, an accepted pin is true rings
+and straight columns where OCCT laid slivers across the whole face.
+
+### Final numbers of the 2026-12-17 session (commit after 5113eb6)
+
+Whole SKF model, HEAD (5113eb6) -> this commit:
+
+    sweep, five pairs   open=0 everywhere in both; 0.08/12 the same 7 winding
+                        bodies (door#40/45/50/59/66, COMPOUND#73/79); 0.25/18
+                        door#40 w8/n4 -> w4/n2; no new defect body
+    sag 0.15/28         cone 72 / cyl 408 / torus 254 edges over -- identical
+    GUI defaults        polys 125,757 -> 125,293, quads 71.1 -> 72.0%
+    cone faces          quads 78.7 -> 83.7%, slivers 16.1 -> 9.2%, >20:1 4.5 -> 2.2%
+    kinks, curved       cone 2275 -> 1259, B-spline 1894 -> 1709,
+                        cylinder 1876 -> 1724, torus 3488 -> 3365, sphere 974 -> 975
+    body 1              caps 2486 -> 2284, needles 1310 -> 1182
+    time (serial)       0.6/20 44 -> 64 s, 0.08/12 126 -> 193 s, GUI 20 -> 26 s;
+                        the GUI's process pool absorbs most of it
+
+LED model: open=0 nonman=0 at all five pairs. hole_faces, up_axis,
+multi_material (Blender 5.2.5), gui_smoke: PASSED.
+
+**Not solved, and where to look next:**
+- Serial time is up 30-50%: `_clipped_rings` (CDT, refinement, kink retries)
+  and `_zip_strip` are pure Python. Profile before adding more.
+- The tapered pins at settings other than the GUI defaults: see the counts
+  above. The fill needs more freedom near a steep cut rim than column/half-
+  column points give it -- Ruppert-style refinement of the whole fill region
+  (not just sagging edges) is the obvious next step.
+- Closed bands that still fold after densifying (body 14 at 0.08/12: 32 of
+  them, including face 302 there) decline to OCCT. A ring strip FANS one ring
+  node out to several rising row nodes; grading the row count toward the cut
+  rim, or a shortest-diagonal zipper, would keep them.
+- Body 1's big organic faces (f133/f134 16,353 mm2, f119-f124): `_patch_rows`
+  builds a real grid but where one rim has far fewer nodes than the other
+  (top edge 6 nodes against ~18 columns) the rim strip FANS, the judge rightly
+  rejects it, and OCCT's erratic mesh stays. The fix is to grade the column
+  count across the rows (2:1 transitions like `_cone_fan`), or to own the
+  shared-edge discretisation so both rims carry matching nodes.
+- f37/f56 (cylinders with a quarter-round notch, 6 edges): the four-sided reading
+  merges edges so the Coons columns curve -- accepted (OCCT had more needles)
+  but it looks bent. A ruled surface in a patch should keep generatrix columns
+  and clip them at slanted sides.
+- 18 torus fillets that are not four-sided (69% slivers, 4,457 polys) and the
+  "one side has nodes, the other none" strips -- both need rows that collapse
+  onto a corner rather than declining.
+
 ### Forced loop cuts (`apply_iso_cuts`) and "By surface type"
 
 Two of Benn's tweaking tools, and the first one is nearly free because

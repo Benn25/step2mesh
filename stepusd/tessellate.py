@@ -19,7 +19,7 @@ coarse settings; with it, every closed solid comes out watertight at every
 setting.
 """
 from __future__ import annotations
-import math, collections
+import bisect, math, collections
 from dataclasses import dataclass, field, replace
 
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -181,6 +181,10 @@ class MeshParams:
                                  # Every rebuilt patch is proved sound before
                                  # use (_patch_is_sound) and otherwise falls
                                  # back to OCCT, so this cannot leak.
+    #: Ruled grid on cones/cylinders whose rims are NOT iso-lines -- a cone
+    #: cut by other geometry (see _wander_rows). Columns are generatrices,
+    #: rows blend from one rim to the other.
+    wander_rims: bool = True
 
     def to_occt(self) -> IMeshTools_Parameters:
         p = IMeshTools_Parameters()
@@ -219,6 +223,7 @@ class Mesh:
     coarsened: int = 0         # body re-meshed coarser to dodge an OCCT defect
     cone_fan_fallbacks: int = 0  # body re-meshed with the cone fan switched off
     plain_face_fallbacks: int = 0  # body re-meshed with only a few faces plain
+    wander_fallbacks: int = 0    # body re-meshed without the trimmed-rim grid
     mesh_seconds: float = 0.0    # wall time tessellate() took, every pass included
     seam_split: int = 0        # a full-revolution face was cut along a generatrix
     iso_cuts_applied: int = 0  # user-forced loop cuts honoured on this body
@@ -1244,6 +1249,10 @@ def _tessellate_cascade(shape, params: MeshParams,
     # grids, the sphere caps and the quads.
     if params.cone_fan and (m.nonmanifold_edges or m.winding_errors):
         attempts.append(("cone_fan_fallbacks", replace(params, cone_fan=False)))
+    # The trimmed-rim grid is the newest structured path; give it its own step
+    # so a fault there costs only those faces, not every grid on the body.
+    if params.wander_rims and params.structured:
+        attempts.append(("wander_fallbacks", replace(params, wander_rims=False)))
     # Gentlest step first: drop the added edge vertices but keep the grid. They
     # are the newest thing here and the most likely to be at fault, and losing
     # them only costs rung alignment, not structure.
@@ -1339,6 +1348,14 @@ def _tessellate_cascade(shape, params: MeshParams,
             attempts.insert(1, ("seam_split",
                                 replace(params, cone_fan=False), cutshape,
                                 face_back))
+            # Volume ranks above winding, so a split that keeps a faulty
+            # trimmed-rim face can outrank every clean fallback (SKF body 14
+            # at 0.08/12 shipped 270 winding errors that way). Give the split
+            # its own no-trimmed-rim variant to compete on equal volume.
+            if params.wander_rims:
+                attempts.insert(2, ("seam_split",
+                                    replace(params, wander_rims=False),
+                                    cutshape, face_back))
 
     best, best_field = m, None
 
@@ -1559,7 +1576,10 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
                     rows = None          # OCCT's own mesh is better here
                     LAST_FACE_PATHS[fi] = "ruled lost to plain"
                 else:
-                    LAST_FACE_PATHS[fi] = ("ruled/swap" if rows_swapped
+                    # rim entries that carry their own v come from _wander_rows
+                    wander = len(rows[0][1][0]) > 2 and rows[0][1][0][1] is not None
+                    LAST_FACE_PATHS[fi] = ("ruled/trimmed rim" if wander
+                                           else "ruled/swap" if rows_swapped
                                            else "ruled")
                     # "Decide per face" has to judge ALL the candidates, not
                     # just each one against plain OCCT. If the ruled grid wins
@@ -1584,8 +1604,12 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
             for rv, row in rows:
                 out_row = []
                 for u, item, *rest in row:
+                    # what the ladder advances by: u, unless the entry names
+                    # its own position along the row (see _patch_rows)
+                    key = rest[1] if len(rest) > 1 else u
                     if item is not None:
-                        out_row.append((l2g[item], nrm[item], u))
+                        out_row.append((l2g[item], nrm[item], key, u,
+                                        rest[0] if rest else rv))
                     else:
                         # a row may carry its own v per point: see _side_rows,
                         # where a band whose two end edges are out of phase gets
@@ -1615,10 +1639,13 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
                                 nn = (dd.X(), dd.Y(), dd.Z())
                         if flipped:
                             nn = (-nn[0], -nn[1], -nn[2])
-                        out_row.append((gi, nn, u))
+                        out_row.append((gi, nn, key, u, v))
                 mat.append(out_row)
+            guard = _is_wander(rows)
             for r in range(len(mat) - 1):
-                for poly in _ladder(mat[r], mat[r + 1], params.quads):
+                for poly in _ladder(mat[r], mat[r + 1], params.quads,
+                                    guard=guard,
+                                    scale=getattr(rows, "scale", (1.0, 1.0))):
                     # Transposing (u, v) is a REFLECTION, so a face read the
                     # swapped way comes out wound backwards. Body 158's
                     # structured attempt had 122 winding errors from exactly
@@ -1702,7 +1729,7 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
                 # worst aspect to 111 with 10% FEWER polygons. The checkbox stays
                 # meaningful for every other surface, where Benn measured the
                 # grid path as worse.
-                cone_fan_tried = False
+                cone_fan_tried = clip_tried = False
                 if stype == GeomAbs_SurfaceType.GeomAbs_Sphere:
                     # apex-outward rings first: it is the only path that keeps
                     # triangles near-equilateral all the way to the middle
@@ -1718,6 +1745,17 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
                     if got_fan is not None:   # only on success: a decline must
                         lattice = got_fan     # not discard an existing alt_patch
                         cone_fan_tried = True
+                # A full cone/cylinder with one clean rim and one CUT rim that
+                # the blended rows could not take (the SKF tapered pins): true
+                # iso-v rings, clipped where the cut rim crosses them. Under
+                # `wander_rims`, so the cascade's wander step drops it too.
+                if (lattice is None and params.wander_rims and stype in (
+                        GeomAbs_SurfaceType.GeomAbs_Cone,
+                        GeomAbs_SurfaceType.GeomAbs_Cylinder)):
+                    got_clip = _clipped_rings(face, tri, loc, params)
+                    if got_clip is not None:
+                        lattice = got_clip
+                        clip_tried = True
                 # grid_trim stays OPT-IN. It now scores itself against OCCT's
                 # mesh before returning, and even so, switching it on for every
                 # banded face measurably hurt: valve cylinders 90.6 -> 82.2% and
@@ -1734,8 +1772,12 @@ def _tessellate_once(shape, params: MeshParams, weld_decimals: int = 7) -> Mesh:
                 if lattice is None and params.lattice:
                     lattice = _lattice_remesh(face, tri, loc, params)
             if lattice is not None:
-                LAST_FACE_PATHS.setdefault(
-                    fi, "cone_fan" if cone_fan_tried else "grid_trim/lattice")
+                if cone_fan_tried:      # the fan replaced whatever lost before
+                    LAST_FACE_PATHS[fi] = "cone_fan"
+                elif clip_tried:
+                    LAST_FACE_PATHS[fi] = "clipped rings"
+                else:
+                    LAST_FACE_PATHS.setdefault(fi, "grid_trim/lattice")
                 # Trimmed cylinder/cone rebuilt on a u-rail lattice: its edges
                 # follow the iso-lines even though its boundary does not.
                 refs, polys, constraints = lattice
@@ -2240,6 +2282,1182 @@ def _side_rows(side, us, vs, umin, umax, tu, tv, max_slant=3.0):
 
 
 RULED_STATS = collections.Counter()
+WANDER_STATS = collections.Counter()
+
+#: curved surfaces the cut-rim grid may take in either reading
+_WANDER_CURVED = frozenset((
+    GeomAbs_SurfaceType.GeomAbs_Torus,
+    GeomAbs_SurfaceType.GeomAbs_BSplineSurface,
+    GeomAbs_SurfaceType.GeomAbs_BezierSurface,
+    GeomAbs_SurfaceType.GeomAbs_SurfaceOfExtrusion,
+    GeomAbs_SurfaceType.GeomAbs_SurfaceOfRevolution,
+))
+
+
+def _u_step(sa, stype, val, umin, umax, vmin, vmax, params):
+    """Largest step in u that a row segment may take and still hold the
+    deflection and angle limits. Exact for a cone or cylinder (a circle of the
+    band's largest radius); measured along three iso-v lines otherwise, in
+    eight pieces so a closed band is not read as a zero-length chord."""
+    du = umax - umin
+    if du <= 0:
+        return None
+    ang = math.radians(max(params.angle_deg, 1.0))
+    if stype in (GeomAbs_SurfaceType.GeomAbs_Cone,
+                 GeomAbs_SurfaceType.GeomAbs_Cylinder):
+        try:
+            if stype == GeomAbs_SurfaceType.GeomAbs_Cone:
+                co = sa.Cone()
+                rmax = max(abs(co.RefRadius() + v * math.sin(co.SemiAngle()))
+                           for v in (vmin, vmax))
+            else:
+                rmax = sa.Cylinder().Radius()
+        except Exception:
+            return None
+        step = ang
+        if params.deflection > 0 and rmax > params.deflection:
+            step = min(step, 2.0 * math.acos(1.0 - params.deflection / rmax))
+        return step
+    n = 1
+    for v in (vmin, 0.5 * (vmin + vmax), vmax):
+        tot = 0
+        for k in range(8):
+            a = umin + du * k / 8
+            tot += _spans_along(lambda t, v=v: val(t, v), a, a + du / 8,
+                                params.deflection, ang, samples=12)
+        n = max(n, tot)
+    return du / n
+
+
+
+def _wander_rows(face, tri, loc, params, us, vs, max_rows: int = 400,
+                 snap_frac: float = 0.5, rel_tol: float = 1e-3,
+                 swap: bool = False):
+    """A cylinder or cone whose rims are NOT iso-lines: the ordinary trimmed
+    cone. Benn's long-standing complaint -- "the meshing is always completely
+    erratic with super long triangles" -- and the numbers agree: on the SKF
+    motor housing (COMPOUND body 14) 78 of 135 cone faces declined the ruled
+    grid with "boundary wanders" and went to OCCT's Delaunay, worst triangle
+    aspect up to 28,000:1. The end chamfer (face 302) is a full-revolution cone
+    whose inner rim is a circle but whose outer rim is wherever the rounded-
+    square housing cuts it; the tapered pins are cut by the housing wall.
+
+    `_ruled_rows` wants each rim at ONE v. It does not need to be: a line of
+    constant u on a cylinder or cone is a straight generatrix, so ANY point on
+    it lies exactly on the surface. As long as each rim is a single-valued
+    graph v = g(u) -- every generatrix crosses it once -- the band between two
+    rims g_bot and g_top is still a ladder: columns ARE generatrices, and row k
+    sits at v = g_bot(u) + t_k (g_top(u) - g_bot(u)), blending from one rim's
+    shape to the other's. Every interior point is exact; each quad is planar
+    (its two side edges are generatrices, which on a cone meet at the apex and
+    on a cylinder are parallel); the rims are OCCT's nodes used verbatim, so
+    the neighbours still weld. Only the two rim strips carry triangles.
+
+    Handles a full revolution (two open chains cut at the seam) and a partial
+    band (one loop with straight end edges at u = umin / umax, whose nodes
+    anchor the rows exactly as `_side_rows` does). Anything else declines:
+    an apex (that is `_cone_fan`), a hole inside the face, a rim that doubles
+    back in u, rims that touch.
+
+    Rim entries carry their own v -- (u, node, v) -- so the probes in
+    `_best_rows` / `_grid_wins` see the real shape. That third element is also
+    how the caller tells these rows from an ordinary ruled band.
+    """
+    sa = BRepAdaptor_Surface(face)
+    stype = sa.GetType()
+    # Cones and cylinders in their natural reading (columns = generatrices).
+    # Every other curved surface -- tori, B-spline fillets, the organic faces
+    # -- in either reading: interior points are evaluated on the surface, so
+    # they are exact wherever they land, and the sag gate sizes the rows.
+    ruled = stype in (GeomAbs_SurfaceType.GeomAbs_Cone,
+                      GeomAbs_SurfaceType.GeomAbs_Cylinder)
+    if ruled and swap:
+        WANDER_STATS["ruled surface read across"] += 1
+        return None
+    if not ruled and stype not in _WANDER_CURVED:
+        WANDER_STATS["surface type"] += 1
+        return None
+
+    def val(u, v):
+        return sa.Value(v, u) if swap else sa.Value(u, v)
+
+    # ONE wire only. SKF housing body 14 face 1 is a whole torus (closed both
+    # ways, all four boundary edges seams) with a hole cut in it: the only
+    # non-seam edges were the HOLE's, and the patch built across the hole
+    # and dropped the torus. No edge was left open -- the rest of its
+    # boundary is seams -- so nothing but 270 winding errors showed it.
+    nw = 0
+    wexp = TopExp_Explorer(face, TopAbs_ShapeEnum.TopAbs_WIRE)
+    while wexp.More():
+        nw += 1
+        wexp.Next()
+    if nw != 1:
+        WANDER_STATS["face has holes"] += 1
+        return None
+    has_seam = False
+
+    runs = []
+    exp = TopExp_Explorer(face, TopAbs_ShapeEnum.TopAbs_EDGE)
+    while exp.More():
+        edge = TopoDS.Edge_s(exp.Current())
+        exp.Next()
+        if BRep_Tool.IsClosed_s(edge, face):
+            has_seam = True
+            continue                    # seam: internal to this face
+        if BRep_Tool.Degenerated_s(edge):
+            WANDER_STATS["apex"] += 1   # _cone_fan's case
+            return None
+        poly = BRep_Tool.PolygonOnTriangulation_s(edge, tri, loc)
+        if poly is None:
+            WANDER_STATS["no edge polygon"] += 1
+            return None
+        nodes = poly.Nodes()
+        runs.append([nodes.Value(k) for k in range(1, poly.NbNodes() + 1)])
+    if not runs:
+        return None
+    allu = [us[i] for r in runs for i in r]
+    allv = [vs[i] for r in runs for i in r]
+    umin, umax = min(allu), max(allu)
+    vmin, vmax = min(allv), max(allv)
+    du, dv = umax - umin, vmax - vmin
+    if du <= 0 or dv <= 0:
+        return None
+    tu = du * rel_tol
+    closed = _band_closed(sa, umin, umax, vmin, vmax, swap)
+    if closed != has_seam:
+        # a seam means the face wraps round; the rims must say so too
+        WANDER_STATS["seams contradict the rims"] += 1
+        return None
+    if not closed:
+        rows = _patch_rows(face, sa, stype, runs, us, vs, params, swap=swap)
+        if rows is not None and _folds(rows, params, swap):
+            WANDER_STATS["patch: folds"] += 1
+            return None
+        if rows is not None and not _area_ok(face, tri, rows, params, swap, val):
+            WANDER_STATS["patch: area does not match the face"] += 1
+            return None
+        return rows
+    if any(all(abs(us[i] - umin) <= tu for i in r)
+           or all(abs(us[i] - umax) <= tu for i in r) for r in runs):
+        WANDER_STATS["edge on the seam"] += 1
+        return None
+
+    # The rim runs must form exactly two open chains.
+    adj = collections.defaultdict(set)
+    for r in runs:
+        for a, b in zip(r, r[1:]):
+            if a != b:
+                adj[a].add(b)
+                adj[b].add(a)
+    chains, seen = [], set()
+    for start in list(adj):
+        if start in seen:
+            continue
+        comp, stack = [], [start]
+        seen.add(start)
+        while stack:
+            x = stack.pop()
+            comp.append(x)
+            for y in adj[x]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+        tips = [x for x in comp if len(adj[x]) == 1]
+        if len(tips) != 2 or any(len(adj[x]) > 2 for x in comp):
+            WANDER_STATS["rim is not a chain"] += 1
+            return None
+        order, prev = [min(tips, key=lambda x: us[x])], None
+        while len(order) < len(comp):
+            nxt = [y for y in adj[order[-1]] if y != prev]
+            if not nxt:
+                break
+            prev = order[-1]
+            order.append(nxt[0])
+        if len(order) != len(comp):
+            return None
+        chains.append(order)
+    if len(chains) != 2:
+        WANDER_STATS["not two rims"] += 1
+        return None
+
+    eps_u = max(du * 1e-7, 1e-12)
+    for ch in chains:
+        cu = [us[i] for i in ch]
+        if any(b - a <= eps_u for a, b in zip(cu, cu[1:])):
+            WANDER_STATS["rim doubles back in u"] += 1
+            return None
+        if abs(cu[0] - umin) > tu or abs(cu[-1] - umax) > tu:
+            WANDER_STATS["rim does not span the band"] += 1
+            return None
+
+    def _g(ch):
+        cu = [us[i] for i in ch]
+        cv = [vs[i] for i in ch]
+
+        def g(u):
+            k = bisect.bisect_left(cu, u)
+            if k <= 0:
+                return cv[0]
+            if k >= len(cu):
+                return cv[-1]
+            t = (u - cu[k - 1]) / (cu[k] - cu[k - 1])
+            return cv[k - 1] + (cv[k] - cv[k - 1]) * t
+        return g
+
+    ga, gb = _g(chains[0]), _g(chains[1])
+    probe_u = sorted({us[i] for ch in chains for i in ch})
+    mean_a = sum(ga(u) for u in probe_u) / len(probe_u)
+    mean_b = sum(gb(u) for u in probe_u) / len(probe_u)
+    if mean_a > mean_b:
+        chains.reverse()
+        ga, gb = gb, ga
+    g_bot, g_top = ga, gb
+    bot, top = chains
+    min_gap = dv * 1e-4
+    if any(g_top(u) - g_bot(u) <= min_gap for u in probe_u):
+        WANDER_STATS["rims touch"] += 1
+        return None
+
+    def _pt(u, v):
+        p = val(u, v)
+        return (p.X(), p.Y(), p.Z())
+
+    def _dist(a, b):
+        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+                         + (a[2] - b[2]) ** 2)
+
+    # Columns: as dense as the denser rim, and never coarser than the
+    # deflection and angle limits allow at the band's largest radius -- a row
+    # is a chord across u, so that is what bounds its sag.
+    step = _u_step(sa, stype, val, umin, umax, vmin, vmax, params)
+    if step is None:
+        return None
+
+    # If one rim IS an iso-line (the circle at the small end of the chamfer,
+    # the free end of a pin), its nodes are the columns: the strip along it
+    # is then all quads and only the cut rim carries triangles. A ring segment
+    # wider than `step` is split evenly, which keeps its nodes as columns.
+    tv = min(dv * rel_tol, 3e-4)
+    clean = [ch for ch in (bot, top)
+             if max(vs[i] for i in ch) - min(vs[i] for i in ch) <= tv]
+    if clean:
+        ring = max(clean, key=len)
+        ru = [us[i] for i in ring]
+        cols = [ru[0]]
+        for a, b in zip(ru, ru[1:]):
+            k = max(1, math.ceil((b - a) / step))
+            cols.extend(a + (b - a) * j / k for j in range(1, k + 1))
+        if len(cols) > 4001:
+            return None
+    else:
+        n_cols = max(len(bot), len(top)) - 1
+        n_cols = int(max(1, min(4000, max(n_cols, math.ceil(du / step)))))
+        uniform = [umin + du * k / n_cols for k in range(n_cols + 1)]
+        dense = sorted(us[i] for i in (bot if len(bot) >= len(top) else top))
+        snap = du / n_cols * snap_frac
+        snapped = []
+        for u in uniform:
+            k = bisect.bisect_left(dense, u)
+            best = min((dense[j] for j in (k - 1, k) if 0 <= j < len(dense)),
+                       key=lambda w: abs(w - u))
+            snapped.append(best if abs(best - u) <= snap else u)
+        cols = sorted(set(snapped))
+
+    bot_row = [(us[i], i, vs[i]) for i in bot]
+    top_row = [(us[i], i, vs[i]) for i in top]
+    v_bot = sum(vs[i] for i in bot) / len(bot)
+    v_top = sum(vs[i] for i in top) / len(top)
+
+    if closed:
+        segs = []
+        for ch in (bot, top):
+            for a, b in zip(ch, ch[1:]):
+                segs.append(_dist(_pt(us[a], vs[a]), _pt(us[b], vs[b])))
+        segs = sorted(s for s in segs if s > 0)
+        if not segs:
+            return None
+        cell = segs[len(segs) // 2]
+        gaps = sorted(_dist(_pt(u, g_bot(u)), _pt(u, g_top(u))) for u in cols)
+        gap = gaps[len(gaps) // 2]
+        n_aspect = int(round(gap / max(cell * params.grid_aspect, 1e-12)))
+        # The rims never agree in u, so a ladder straight from one to the
+        # other is all diagonals. Two uniform interior rows put a strip of
+        # quads in the middle and confine the mismatch to the rims -- but only
+        # where the band is tall enough to hold them without slivers.
+        n_fit = int(round(gap / max(cell, 1e-12)))
+        nrows = max(1, min(max_rows, max(n_aspect, min(3, n_fit))))
+
+        def _build(n):
+            out = _Rows([(v_bot, bot_row)])
+            out.scale = _rows_scale(face, swap)
+            for k in range(1, n):
+                t = k / n
+                out.append((v_bot + (v_top - v_bot) * t,
+                            [(u, None, g_bot(u) + (g_top(u) - g_bot(u)) * t)
+                             for u in cols]))
+            out.append((v_top, top_row))
+            return out
+
+        # The strip against the CUT rim is all diagonals (its nodes sit at
+        # arbitrary u), and a diagonal across a curved surface bows far more
+        # than a row segment: on face 302 a 10 mm-tall strip measured 0.39 mm
+        # against 0.3 asked. Add rows until the diagonals are inside
+        # tolerance, exactly as `_ruled_rows` sizes a band on its cell
+        # diagonal. The rim's own segments are OCCT's and are not judged.
+        rows = _build(nrows)
+        sc = _uv_scales(face)
+        if sc is not None and params.deflection > 0:
+            for _ in range(8):
+                got = _rows_candidate(rows, params, swap, sc[0], sc[1])
+                if got is None:
+                    break
+                sag = _max_chord_sag(got[0], sa, limit=params.deflection,
+                                     swap=swap, skip=_rim_segments(rows))
+                if sag <= params.deflection or nrows >= max_rows:
+                    break
+                nrows = min(max_rows, max(nrows + 1, int(
+                    nrows * math.sqrt(sag / params.deflection)) + 1))
+                rows = _build(nrows)
+        if _folds(rows, params, swap):
+            # give every node of a cut rim its own column: each then has a
+            # rung straight below it and cannot sit under a chord
+            cut = [us[i] for ch in (bot, top) if ch not in clean for i in ch]
+            cols = sorted(set(cols) | set(cut))
+            rows = _build(nrows)
+            if _folds(rows, params, swap):
+                WANDER_STATS["closed: folds"] += 1
+                return None
+        if not _area_ok(face, tri, rows, params, swap, val):
+            WANDER_STATS["closed: area does not match the face"] += 1
+            return None
+        WANDER_STATS["ok closed"] += 1
+        return rows
+    return None
+
+
+def _area_ok(face, tri, rows, params, swap, val, rel: float = 0.03) -> bool:
+    """Does the rebuilt face cover the SAME surface as the B-rep face?
+
+    Watertightness cannot see a patch laid over the wrong region when the rest
+    of the face's boundary is seams -- face 1 of SKF body 14 was meshed across
+    its hole and lost the whole torus with no open edge. Area can.
+
+    Against the EXACT B-rep area, one-sided. A mesh inscribed in the surface
+    can only come in UNDER it (chord sag: a few per cent on a small radius,
+    bounded by the angle limit), so the floor is generous -- but it can never
+    come in OVER, and over-coverage is the signature of a fold. OCCT's own
+    triangulation is no reference: on SKF body 14 face 302 it covers 23,192
+    mm2 of a 12,855 mm2 face -- it folds over itself, which is the "erratic"
+    mesh Benn sees -- while this rebuild comes to 12,866."""
+    try:
+        from OCP.GProp import GProp_GProps
+        from OCP.BRepGProp import BRepGProp
+        g = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, g)
+        want = g.Mass()
+        if want <= 0:
+            return False
+        got = _rows_candidate(rows, params, swap, 1.0, 1.0)
+        if got is None:
+            return False
+        area, cache = 0.0, {}
+        for poly in got[0]:
+            pts = []
+            for q in poly:
+                if q not in cache:
+                    p = val(q[0], q[1])
+                    cache[q] = (p.X(), p.Y(), p.Z())
+                pts.append(cache[q])
+            ax, ay, az = pts[0]
+            for i in range(1, len(pts) - 1):
+                bx, by, bz = pts[i]
+                cx, cy, cz = pts[i + 1]
+                ux, uy, uz = bx - ax, by - ay, bz - az
+                wx, wy, wz = cx - ax, cy - ay, cz - az
+                area += 0.5 * math.sqrt((uy * wz - uz * wy) ** 2
+                                        + (uz * wx - ux * wz) ** 2
+                                        + (ux * wy - uy * wx) ** 2)
+        return want * (1.0 - 5.0 * rel) <= area <= want * (1.0 + rel / 6.0)
+    except Exception:
+        return False
+
+
+def _folds(rows, params, swap) -> int:
+    """Polygons of the ladder that are wound against the rest IN UV -- folded
+    over. A cut rim that dips faster than the column spacing puts a rim node
+    below the chord of the row under it, and the triangle joining them turns
+    inside out (SKF body 14's tapered pins: 9 of 120, and an area 7% OVER the
+    true surface). Counted against the majority sign, so it does not care
+    which way the rows happen to run."""
+    got = _rows_candidate(rows, params, swap, 1.0, 1.0)
+    if got is None:
+        return 0
+    signs = []
+    for poly in got[0]:
+        a2 = 0.0
+        for i in range(len(poly)):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % len(poly)]
+            a2 += x1 * y2 - x2 * y1
+        signs.append(a2)
+    pos = sum(1 for a in signs if a > 0)
+    neg = sum(1 for a in signs if a < 0)
+    zero = len(signs) - pos - neg
+    return min(pos, neg) + zero
+
+
+def _patch_rows(face, sa, stype, runs, us, vs, params, tol: float = 3e-4,
+                swap: bool = False):
+    """A PARTIAL cone/cylinder face as a four-sided patch: two rims (running
+    round the axis) and two sides (running along it), any of them curved.
+
+    The housing's fins cut the cone into narrow strips whose sides are the fin
+    walls -- B-spline curves, not generatrices -- so there is no u = const end
+    edge to anchor a ladder on. 58 of body 14's cone faces were that shape, and
+    OCCT meshes them as a few needles (worst 4,695:1 on face 623).
+
+    The boundary loop is split into four runs of edges by direction (along u
+    vs along v, measured in millimetres), and rows are laid between the two
+    rims by transfinite (Coons) interpolation in UV, anchored at the nodes the
+    sides already carry -- so no vertex is ever added to a shared edge. With no
+    side nodes it is one span: a ladder straight from rim to rim. Interior
+    points are evaluated on the surface, so they are exact; the ladder advances
+    by normalised position along each row (the 4th element of every entry),
+    not by u, because two rims of a slanted strip need not share any u at all.
+    """
+    # one closed loop of boundary nodes
+    adj = collections.defaultdict(list)
+    seg_run = {}
+    for ri, r in enumerate(runs):
+        for a, b in zip(r, r[1:]):
+            if a == b:
+                continue
+            adj[a].append(b)
+            adj[b].append(a)
+            seg_run[(a, b)] = seg_run[(b, a)] = ri
+    if not adj or any(len(set(n)) != 2 for n in adj.values()):
+        WANDER_STATS["patch: not one loop"] += 1
+        return None
+    start = next(iter(adj))
+    loop, prev = [start], None
+    while True:
+        nxt = [y for y in adj[loop[-1]] if y != prev]
+        if not nxt:
+            return None
+        prev = loop[-1]
+        if nxt[0] == start:
+            break
+        loop.append(nxt[0])
+        if len(loop) > len(adj):
+            return None
+    if len(loop) != len(adj):
+        WANDER_STATS["patch: not one loop"] += 1      # a hole in the face
+        return None
+
+    def val(u, v):
+        return sa.Value(v, u) if swap else sa.Value(u, v)
+
+    au = [us[i] for r in runs for i in r]
+    av = [vs[i] for r in runs for i in r]
+    eu = max((max(au) - min(au)) * 1e-4, 1e-9)
+    ev = max((max(av) - min(av)) * 1e-4, 1e-9)
+
+    # Each EDGE is "rim" (runs along u) or "side" (runs along v), from its
+    # end-to-end extent in MILLIMETRES -- |dS/du| du against |dS/dv| dv at its
+    # middle -- so it means the same on a cone, a torus or a B-spline.
+    kind = {}
+    for ri, r in enumerate(runs):
+        a, b, c = r[0], r[-1], r[len(r) // 2]
+        try:
+            here = val(us[c], vs[c])
+            su = here.Distance(val(us[c] + eu, vs[c])) / eu
+            sv = here.Distance(val(us[c], vs[c] + ev)) / ev
+        except Exception:
+            return None
+        along_u = su * abs(us[b] - us[a])
+        kind[ri] = "rim" if along_u >= sv * abs(vs[b] - vs[a]) else "side"
+    seg_kind = [kind[seg_run[(loop[k], loop[(k + 1) % len(loop)])]]
+                for k in range(len(loop))]
+    # rotate so a group starts at index 0, then cut into same-kind groups
+    first = next((k for k in range(len(loop))
+                  if seg_kind[k] != seg_kind[k - 1]), None)
+    if first is None:
+        WANDER_STATS["patch: not four sides"] += 1
+        return None
+    loop = loop[first:] + loop[:first]
+    seg_kind = seg_kind[first:] + seg_kind[:first]
+    groups = []
+    for k in range(len(loop)):
+        if not groups or seg_kind[k] != groups[-1][0]:
+            groups.append([seg_kind[k], [loop[k]]])
+        groups[-1][1].append(loop[(k + 1) % len(loop)])
+    if len(groups) != 4 or [g[0] for g in groups] not in (
+            ["rim", "side", "rim", "side"], ["side", "rim", "side", "rim"]):
+        WANDER_STATS["patch: not four sides"] += 1
+        return None
+    if groups[0][0] == "side":
+        groups = groups[1:] + groups[:1]
+    ga, gb, gc, gd = (g[1] for g in groups)   # a: c0->c1  b: c1->c2  c: c2->c3  d: c3->c0
+    mean = lambda ch: sum(vs[i] for i in ch) / len(ch)
+    if mean(ga) <= mean(gc):
+        bot, top, right, left = ga, gc[::-1], gb, gd[::-1]
+    else:
+        bot, top, right, left = gc, ga[::-1], gd, gb[::-1]
+    # run the rows the way u runs, so the ladder winds like every other band
+    if us[bot[-1]] < us[bot[0]]:
+        bot, top, left, right = bot[::-1], top[::-1], right, left
+    if not (us[top[-1]] > us[top[0]]):
+        WANDER_STATS["patch: rims disagree in direction"] += 1
+        return None
+    # corners must close the quad
+    if not (bot[0] == left[0] and bot[-1] == right[0]
+            and top[0] == left[-1] and top[-1] == right[-1]):
+        WANDER_STATS["patch: corners do not close"] += 1
+        return None
+
+    def xyz(i):
+        p = val(us[i], vs[i])
+        return (p.X(), p.Y(), p.Z())
+
+    def arc(ch):
+        out = [0.0]
+        for a, b in zip(ch, ch[1:]):
+            out.append(out[-1] + math.dist(xyz(a), xyz(b)))
+        tot = out[-1]
+        if tot <= 0:
+            return None
+        return [x / tot for x in out]
+
+    sb, st_, tl, tr = arc(bot), arc(top), arc(left), arc(right)
+    if None in (sb, st_, tl, tr):
+        return None
+    if any(b <= a for s in (sb, st_, tl, tr) for a, b in zip(s, s[1:])):
+        WANDER_STATS["patch: repeated node"] += 1
+        return None
+    # Two rims with the same node count pair node for node: a strip of quads
+    # from corner to corner. Their arc positions differ slightly (a plane cut
+    # through a cone is not uniformly sampled), and keying the ladder on those
+    # would split every cell with a diagonal. Unlike a closed band there is no
+    # phase to be out of -- both rims start and end on the shared corners.
+    if len(bot) == len(top):
+        st_ = list(sb)
+
+    def curve(ch, ss):
+        cu = [us[i] for i in ch]
+        cv = [vs[i] for i in ch]
+
+        def f(s):
+            k = min(max(bisect.bisect_left(ss, s), 1), len(ss) - 1)
+            w = (s - ss[k - 1]) / (ss[k] - ss[k - 1])
+            return (cu[k - 1] + (cu[k] - cu[k - 1]) * w,
+                    cv[k - 1] + (cv[k] - cv[k - 1]) * w)
+        return f
+
+    B, T_, L, R = curve(bot, sb), curve(top, st_), curve(left, tl), curve(right, tr)
+    P00, P10, P01, P11 = B(0.0), B(1.0), T_(0.0), T_(1.0)
+
+    def coons(s, t):
+        b, tt, l, r = B(s), T_(s), L(t), R(t)
+        return tuple((1 - t) * b[k] + t * tt[k] + (1 - s) * l[k] + s * r[k]
+                     - ((1 - s) * (1 - t) * P00[k] + s * (1 - t) * P10[k]
+                        + (1 - s) * t * P01[k] + s * t * P11[k])
+                     for k in (0, 1))
+
+    # Columns: the cleaner rim's own nodes (an iso-line rim then gets all
+    # quads), split where either rim would step further round the axis than
+    # the deflection and angle allow.
+    vmax = max(vs[i] for i in bot + top)
+    vmin = min(vs[i] for i in bot + top)
+    step = _u_step(sa, stype, val, min(au), max(au), vmin, vmax, params)
+    if step is None:
+        return None
+    flat = lambda ch: max(vs[i] for i in ch) - min(vs[i] for i in ch)
+    base = min((bot, sb), (top, st_), key=lambda c: (flat(c[0]) > tol, -len(c[0])))
+    cols = [base[1][0]]
+    for a, b in zip(base[1], base[1][1:]):
+        span = max(abs(B(b)[0] - B(a)[0]), abs(T_(b)[0] - T_(a)[0]))
+        k = max(1, math.ceil(span / step))
+        cols.extend(a + (b - a) * j / k for j in range(1, k + 1))
+    if len(cols) > 4001:
+        return None
+
+    # Rows anchored on the side nodes, paired like `_side_rows` pairs them.
+    ln, rn = left[1:-1], right[1:-1]
+    lt, rt = tl[1:-1], tr[1:-1]
+    if bool(ln) != bool(rn):
+        WANDER_STATS["patch: one side has nodes, the other none"] += 1
+        return None
+    pairs = list(zip(range(len(ln)), range(len(rn))))
+    if len(ln) != len(rn):
+        n = max(len(ln), len(rn))
+        if min(len(ln), len(rn)) < n * 0.5:
+            WANDER_STATS["patch: sides too lopsided"] += 1
+            return None
+        pairs = [(min(len(ln) - 1, int(k * len(ln) / n)),
+                  min(len(rn) - 1, int(k * len(rn) / n))) for k in range(n)]
+
+    rows = _Rows([(sum(vs[i] for i in bot) / len(bot),
+                   [(us[i], i, vs[i], s) for i, s in zip(bot, sb)])])
+    rows.scale = _rows_scale(face, swap)
+    inner = [s for s in cols if 0.0 < s < 1.0]
+    for a, b in pairs:
+        t0, t1 = lt[a], rt[b]
+        pts = [(us[ln[a]], ln[a], vs[ln[a]], 0.0)]
+        for s in inner:
+            u, v = coons(s, t0 + (t1 - t0) * s)
+            pts.append((u, None, v, s))
+        pts.append((us[rn[b]], rn[b], vs[rn[b]], 1.0))
+        rows.append((0.5 * (vs[ln[a]] + vs[rn[b]]), pts))
+    rows.append((sum(vs[i] for i in top) / len(top),
+                 [(us[i], i, vs[i], s) for i, s in zip(top, st_)]))
+    WANDER_STATS["ok patch"] += 1
+    return rows
+
+
+CLIP_STATS = collections.Counter()
+CLIP_LAST = {}            # numbers from the last _clipped_rings, for debugging
+CLIP_PAD = 0.35          # sideways clearance, x the interval width
+CLIP_MARGIN = 0.35       # vertical clearance, x the level spacing
+
+
+def _clipped_rings(face, tri, loc, params):
+    """A full-revolution cone or cylinder with one clean rim and one CUT rim,
+    meshed the way Fusion does it: rings that stay true iso-v circles, parallel
+    to the clean rim, CLIPPED where the cut rim crosses them.
+
+    The SKF tapered pins (body 14 f375-f416) are why. The pin's cut rim swoops
+    from 31 mm above its ring to 2 mm, and rows BLENDED between the rims
+    (`_wander_rows`) compress into that dip and fold: between two columns a
+    row passes over a dipping rim node, the strip outline crosses itself, and
+    no triangulation of it is valid. Rings at fixed heights cannot do that.
+
+    Construction, all in the face's own (u, v):
+      * columns = the clean ring's nodes (deduped by 3D position, so the seam
+        is one column and the patch wraps by index, like `_cone_fan`);
+      * levels every D along the axis (a straight generatrix: exact at any
+        spacing), D = the ring's cell width x min(grid_aspect, 2);
+      * between columns c and c+1, a cell of level k exists only if the cut
+        rim stays at least 0.35 D above its top over the WHOLE interval (the
+        rim is a polyline, so its minimum is at a node or an end -- exact);
+      * the cells are quads; above them, the "staircase" of their tops and the
+        cut rim bound one strip, which `_zip_strip` solves (no fold, best
+        worst-corner). The staircase is strictly below the rim everywhere, so
+        the strip is a simple polygon.
+
+    Returns (refs, polys, constraints) like `_cone_fan`, or None. Proves itself
+    before returning: sound in index space, area within the one-sided bound,
+    and no more kinks or slivers than OCCT's own mesh of the face.
+    """
+    CLIP_STATS["attempt"] += 1
+    sa = BRepAdaptor_Surface(face)
+    stype = sa.GetType()
+    if stype not in (GeomAbs_SurfaceType.GeomAbs_Cone,
+                     GeomAbs_SurfaceType.GeomAbs_Cylinder) or not tri.HasUVNodes():
+        return None
+    nw = 0
+    wexp = TopExp_Explorer(face, TopAbs_ShapeEnum.TopAbs_WIRE)
+    while wexp.More():
+        nw += 1
+        wexp.Next()
+    if nw != 1:
+        CLIP_STATS["face has holes"] += 1
+        return None
+    runs, has_seam = [], False
+    exp = TopExp_Explorer(face, TopAbs_ShapeEnum.TopAbs_EDGE)
+    while exp.More():
+        edge = TopoDS.Edge_s(exp.Current())
+        exp.Next()
+        if BRep_Tool.IsClosed_s(edge, face):
+            has_seam = True
+            continue
+        if BRep_Tool.Degenerated_s(edge):
+            CLIP_STATS["apex"] += 1
+            return None
+        poly = BRep_Tool.PolygonOnTriangulation_s(edge, tri, loc)
+        if poly is None:
+            return None
+        nodes = poly.Nodes()
+        runs.append([nodes.Value(k) for k in range(1, poly.NbNodes() + 1)])
+    if not has_seam or not runs:
+        CLIP_STATS["not a full revolution"] += 1
+        return None
+    us, vs = {}, {}
+    for r in runs:
+        for i in r:
+            q = tri.UVNode(i)
+            us[i], vs[i] = q.X(), q.Y()
+    umin, umax = min(us.values()), max(us.values())
+    vmin, vmax = min(vs.values()), max(vs.values())
+    P = umax - umin
+    if P <= 0 or vmax <= vmin or not _band_closed(sa, umin, umax, vmin, vmax, False):
+        CLIP_STATS["not a full revolution"] += 1
+        return None
+
+    # two open chains, each running umin -> umax
+    adj = collections.defaultdict(set)
+    for r in runs:
+        for a, b in zip(r, r[1:]):
+            if a != b:
+                adj[a].add(b)
+                adj[b].add(a)
+    chains, seen = [], set()
+    for start in list(adj):
+        if start in seen:
+            continue
+        comp, stack = [], [start]
+        seen.add(start)
+        while stack:
+            x = stack.pop()
+            comp.append(x)
+            for y in adj[x]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+        tips = [x for x in comp if len(adj[x]) == 1]
+        if len(tips) != 2 or any(len(adj[x]) > 2 for x in comp):
+            CLIP_STATS["rim is not a chain"] += 1
+            return None
+        order, prev = [min(tips, key=lambda x: us[x])], None
+        while len(order) < len(comp):
+            nxt = [y for y in adj[order[-1]] if y != prev]
+            if not nxt:
+                return None
+            prev = order[-1]
+            order.append(nxt[0])
+        cu = [us[i] for i in order]
+        if any(b - a <= P * 1e-7 for a, b in zip(cu, cu[1:])):
+            CLIP_STATS["rim doubles back"] += 1
+            return None
+        chains.append(order)
+    if len(chains) != 2:
+        CLIP_STATS["not two rims"] += 1
+        return None
+    tv = min((vmax - vmin) * 1e-3, 3e-4)
+    flat = [ch for ch in chains
+            if max(vs[i] for i in ch) - min(vs[i] for i in ch) <= tv]
+    if len(flat) != 1:
+        CLIP_STATS["needs one clean rim and one cut rim"] += 1
+        return None
+    ring = flat[0]
+    cut = chains[1] if chains[0] is ring else chains[0]
+    v0 = sum(vs[i] for i in ring) / len(ring)
+    sgn = 1.0 if sum(vs[i] for i in cut) / len(cut) > v0 else -1.0
+    cut_u = [us[i] for i in cut]
+    cut_h = [sgn * (vs[i] - v0) for i in cut]
+    if min(cut_h) <= 0:
+        CLIP_STATS["rims cross"] += 1
+        return None
+
+    def val(u, v):
+        p = sa.Value(u, v)
+        return (p.X(), p.Y(), p.Z())
+
+    # columns: the ring's nodes, one per 3D position (the seam is one column)
+    ring_nodes, pos_seen = [], set()
+    for i in ring:
+        q = tri.Node(i)
+        key = (round(q.X(), 7), round(q.Y(), 7), round(q.Z(), 7))
+        if key not in pos_seen:
+            pos_seen.add(key)
+            ring_nodes.append(i)
+    N = len(ring_nodes)
+    if N < 3:
+        return None
+    U = [us[i] for i in ring_nodes] + [us[ring_nodes[0]] + P]
+    step = _u_step(sa, stype, lambda u, v: sa.Value(u, v), umin, umax,
+                   vmin, vmax, params)
+    if step is None or any(U[c + 1] - U[c] > step * 1.0001 for c in range(N)):
+        CLIP_STATS["ring too coarse for the far rim"] += 1
+        return None
+    widths = sorted(math.dist(val(U[c], v0), val(U[c + 1], v0)) for c in range(N))
+    cell = widths[N // 2]
+    if cell <= 0:
+        return None
+    D = cell * min(max(params.grid_aspect, 1.0), 2.0)
+    margin = CLIP_MARGIN * D
+
+    def h_at(u):
+        k = bisect.bisect_left(cut_u, u)
+        if k <= 0:
+            return cut_h[0]
+        if k >= len(cut_u):
+            return cut_h[-1]
+        t = (u - cut_u[k - 1]) / (cut_u[k] - cut_u[k - 1])
+        return cut_h[k - 1] + (cut_h[k] - cut_h[k - 1]) * t
+
+    def h_min(a, b):
+        """Lowest cut-rim height over [a, b] in u, wrapping across the seam
+        (the rim is a polyline: its minimum is at a node or an end)."""
+        out = []
+        for lo_, hi_ in ((a, b), (a - P, b - P), (a + P, b + P)):
+            lo_, hi_ = max(lo_, umin), min(hi_, umax)
+            if hi_ < lo_:
+                continue
+            k0 = bisect.bisect_right(cut_u, lo_)
+            k1 = bisect.bisect_left(cut_u, hi_)
+            out += [h_at(lo_), h_at(hi_)] + cut_h[k0:k1]
+        return min(out)
+
+    # Each interval is judged over itself WIDENED by 35% on both sides: a
+    # cut rim that drops almost along a generatrix 0.2 mm beside a column
+    # otherwise leaves a sliver between the column's climb and the rim that
+    # nothing can triangulate cleanly (26 kinks on pin 375 against OCCT's 4).
+    m = []
+    for c in range(N):
+        a, b = U[c], U[c + 1]
+        pad = CLIP_PAD * (b - a)
+        hmin = min(h_min(a, b), h_min(a - pad, b + pad))
+        m.append(max(0, int(math.floor((hmin - margin) / D))))
+    if max(m) > 400:
+        return None
+    # Build, and where a kink names grid points, lower the cells beside them
+    # and build again. SKF pins at 0.15/20: the caps were one cut-rim node
+    # almost in line with the top two points of a column climb; those points
+    # are ours, so the cells under them give way rather than the face.
+    skip_inner = set()
+
+    def _build(m):
+        tops = [max(m[c - 1], m[c]) for c in range(N)]
+
+        # refs: boundary ints first (deduped by position), then interior points
+        refs, rid = [], {}
+
+        def ref_int(i):
+            q = tri.Node(i)
+            key = (round(q.X(), 7), round(q.Y(), 7), round(q.Z(), 7))
+            if key not in rid:
+                rid[key] = len(refs)
+                refs.append(int(i))
+            return rid[key]
+
+        ring_id = [ref_int(i) for i in ring_nodes]
+        cut_id = [ref_int(i) for i in cut]
+        pt_id, grid_of = {}, {}
+        for c in range(N):
+            for k in range(1, tops[c] + 1):
+                pt_id[(c, k)] = len(refs)
+                grid_of[len(refs)] = ("cell", (c, k))
+                refs.append((U[c], v0 + sgn * k * D))
+
+        def node(c, k):
+            c2 = c % N
+            return ring_id[c2] if k == 0 else pt_id[(c2, k)]
+
+        polys = []
+        for c in range(N):
+            for k in range(m[c]):
+                q = (node(c, k), node(c + 1, k), node(c + 1, k + 1), node(c, k + 1))
+                polys.append(q if sgn > 0 else tuple(reversed(q)))
+
+        # staircase of the cell tops, unrolled from column 0 to column N
+        def entry(c, k):
+            return (node(c, k), None, U[c], U[c], v0 + sgn * k * D)
+
+        # The seam closes the unrolled outline with two edges up to the rim. They
+        # must leave column 0 from its TOP point: leaving lower runs them along
+        # the column's own climb, the outline overlaps itself, and the fill fails.
+        t0 = max(m[N - 1], m[0])
+        stair = [entry(0, t0)]
+
+        def climb(c, k_from, k_to):
+            stepk = 1 if k_to > k_from else -1
+            for k in range(k_from + stepk, k_to + stepk, stepk):
+                stair.append(entry(c, k))
+
+        climb(0, t0, m[0])
+        for c in range(N):
+            stair.append(entry(c + 1, m[c]))
+            if c + 1 < N:
+                climb(c + 1, m[c], m[c + 1])
+        climb(N, m[N - 1], t0)
+        rim = [(cut_id[k], None, us[i], us[i], vs[i]) for k, i in enumerate(cut)]
+        # The region between the staircase and the cut rim, as ONE simple polygon
+        # in seam-unrolled, true-scale (u, v), filled by CONSTRAINED DELAUNAY: of
+        # every triangulation of that polygon it has the largest smallest angle.
+        # A strip-only fill (`_zip_strip`) cannot do that where the rim dives
+        # steeply beside a ring node -- it left 6-10 kinks per pin against OCCT's
+        # 0-1 -- because it may only join the two rows, never two nodes of one.
+        sc = _uv_scales(face) or (1.0, 1.0)
+        loop = (stair + rim[::-1]) if sgn > 0 else (rim + stair[::-1])
+        # Interior points: the columns' own ring levels continued up into the free
+        # region, wherever they keep clear of the cut rim -- the fill then has
+        # points to connect a short steep rim segment to, instead of a needle
+        # fanned from a node far away. Unrolled, so column N stands in for 0.
+        lxy = [(e[3] * sc[0], e[4] * sc[1]) for e in loop]
+        rim_xy = [(us[i] * sc[0], vs[i] * sc[1]) for i in cut]
+        clear = 0.3 * D
+
+        def _rim_dist(x, y):
+            best = float("inf")
+            for (ax, ay), (bx, by) in zip(rim_xy, rim_xy[1:]):
+                dx, dy = bx - ax, by - ay
+                L2 = dx * dx + dy * dy
+                t = 0.0 if L2 <= 0 else max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / L2))
+                best = min(best, math.hypot(x - ax - t * dx, y - ay - t * dy))
+            return best
+
+        inner, inner_uv, inner_ck = [], [], []
+        # on every column and half-way between columns, at every level above
+        # the cells that keeps clear of the rim: the fill's edges then stay a
+        # column or less long, which is what keeps them inside the deviation
+        for c in range(N + 1):
+            for half in (False, True):
+                if half and c == N:
+                    continue
+                cc = c % N
+                if not half and c == N and tops[0] == t0:
+                    continue             # column 0's points are already placed
+                uu = 0.5 * (U[c] + U[c + 1]) if half else U[c]
+                base = m[c] if half else (tops[cc] if c < N else t0)
+                k = base + (1 if not half else 1)
+                if half:
+                    k = base + 1
+                while True:
+                    v = v0 + sgn * (k - (0.5 if half else 0.0)) * D
+                    if sgn * (v - v0) >= h_at(uu) - margin * (0.5 if half else 1.0):
+                        break
+                    x, y = uu * sc[0], v * sc[1]
+                    tag = (cc, k + (1000 if half else 0))
+                    if _rim_dist(x, y) >= clear and tag not in skip_inner:
+                        inner.append((x, y))
+                        inner_uv.append((uu if (c < N or half) else U[0], v))
+                        inner_ck.append(tag)
+                    k += 1
+        n_loop = len(loop)
+
+        def _uv_of(x):
+            if x < n_loop:
+                return loop[x][3], loop[x][4]
+            return inner[x - n_loop][0] / sc[0], inner[x - n_loop][1] / sc[1]
+
+        def _is_outline(x, y):
+            return (x < n_loop and y < n_loop
+                    and (abs(x - y) == 1 or abs(x - y) == n_loop - 1))
+
+        # Fill, then REFINE: every edge the fill adds must hold the deviation
+        # as a chord (flattened (u, v) hides how far a long chord cuts inside --
+        # one spanned 95 degrees of a 9 mm pin, 3 mm deep). A sagging edge gets
+        # a point at its midpoint and the region is filled again, so long
+        # diagonals halve until they hold. The outline's own edges are exempt:
+        # the cut rim's segments are OCCT's, the same in every candidate.
+        filled = None
+        for _ref in range(10):
+            filled = _cdt_fill(lxy, inner)
+            if filled is None:
+                CLIP_STATS["fill failed"] += 1
+                return None
+            mids, seen_e = [], set()
+            for a, b, c in filled:
+                for x, y, z_ in ((a, b, c), (b, c, a), (c, a, b)):
+                    if _is_outline(x, y):
+                        continue
+                    key = (x, y) if x < y else (y, x)
+                    if key in seen_e:
+                        continue
+                    seen_e.add(key)
+                    (ua, va), (ub, vb) = _uv_of(x), _uv_of(y)
+                    pa, pb = val(ua, va), val(ub, vb)
+                    um, vm = 0.5 * (ua + ub), 0.5 * (va + vb)
+                    pm = val(um, vm)
+                    sag = math.dist(((pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2,
+                                     (pa[2] + pb[2]) / 2), pm)
+                    if params.deflection > 0 and sag > params.deflection:
+                        # Nudge 2% toward the opposite corner. A point exactly
+                        # ON the edge can be left degenerate by constraint
+                        # recovery -- the same edge then survives every round
+                        # (seen on SKF pin 375: one midpoint inserted five
+                        # times, never used). Strictly inside the triangle, it
+                        # lies within the circumcircles of both triangles on
+                        # the edge, so the Delaunay fill must split it.
+                        uc, vc = _uv_of(z_)
+                        mids.append([(um + f * (uc - um), vm + f * (vc - vm))
+                                     for f in (0.02, 0.15, 0.3)])
+            if not mids:
+                break
+            added = 0
+            have = {(round(x0, 7), round(y0, 7)) for x0, y0 in inner}
+            for options in mids:
+                # the first spot not already dropped for a kink: refinement and
+                # the kink retry must not fight over one point forever
+                pick = None
+                for um, vm in options:
+                    tag = ("mid", round(um, 9), round(vm, 9))
+                    key = (round(um * sc[0], 7), round(vm * sc[1], 7))
+                    if tag not in skip_inner and key not in have:
+                        pick = (um, vm, tag, key)
+                        break
+                if pick is None:
+                    continue
+                um, vm, tag, key = pick
+                have.add(key)
+                inner.append((um * sc[0], vm * sc[1]))
+                inner_uv.append((um if um <= umax else um - P, vm))
+                inner_ck.append(tag)
+                added += 1
+            if not added:
+                CLIP_STATS["fill sags"] += 1
+                return None
+        else:
+            CLIP_STATS["fill sags"] += 1
+            return None
+        extra_id = {}
+        for a, b, c in filled:
+            ids = []
+            for x in (a, b, c):
+                if x < n_loop:
+                    ids.append(loop[x][0])
+                else:
+                    j = x - n_loop
+                    if j not in extra_id:
+                        extra_id[j] = len(refs)
+                        refs.append(inner_uv[j])
+                        grid_of[extra_id[j]] = ("inner", inner_ck[j])
+                    ids.append(extra_id[j])
+            if len(set(ids)) == 3:
+                polys.append(tuple(ids))
+
+        cons = [(ring_id[c], ring_id[(c + 1) % N]) for c in range(N)]
+        cut_loop = []
+        for x in cut_id:
+            if not cut_loop or cut_loop[-1] != x:
+                cut_loop.append(x)
+        if cut_loop[0] == cut_loop[-1]:
+            cut_loop.pop()
+        cons += [(cut_loop[k], cut_loop[(k + 1) % len(cut_loop)])
+                 for k in range(len(cut_loop))]
+        if not _patch_is_sound(polys, cons):
+            CLIP_STATS["unsound"] += 1
+            return None
+
+        # prove it: area (one-sided), and no more kinks or slivers than OCCT's mesh
+        def xyz(r):
+            return val(us[r], vs[r]) if isinstance(r, int) else val(*r)
+
+        pts = [xyz(r) for r in refs]
+        mine = [[pts[i] for i in poly] for poly in polys]
+        area = 0.0
+        for p3 in mine:
+            ax, ay, az = p3[0]
+            for t in range(1, len(p3) - 1):
+                bx, by, bz = p3[t]
+                cx, cy, cz = p3[t + 1]
+                ux, uy, uz = bx - ax, by - ay, bz - az
+                wx, wy, wz = cx - ax, cy - ay, cz - az
+                area += 0.5 * math.sqrt((uy * wz - uz * wy) ** 2 + (uz * wx - ux * wz) ** 2
+                                        + (ux * wy - uy * wx) ** 2)
+        try:
+            from OCP.GProp import GProp_GProps
+            from OCP.BRepGProp import BRepGProp
+            g = GProp_GProps()
+            BRepGProp.SurfaceProperties_s(face, g)
+            want = g.Mass()
+        except Exception:
+            return None
+        CLIP_LAST.clear()
+        CLIP_LAST.update(area=area, want=want, levels=list(m), D=D, cell=cell, patch=(refs, polys),
+                         polys=len(polys))
+        if not (want * 0.85 <= area <= want * 1.005):
+            CLIP_STATS["area does not match the face"] += 1
+            return None
+        occt = []
+        for t in range(1, tri.NbTriangles() + 1):
+            tri_ids = tri.Triangle(t).Get()
+            occt.append([val(tri.UVNode(i).X(), tri.UVNode(i).Y()) for i in tri_ids])
+
+        def slivers(ps):
+            n = 0
+            for p3 in ps:
+                k = len(p3)
+                for t in range(k):
+                    a = [p3[t - 1][j] - p3[t][j] for j in range(3)]
+                    b = [p3[(t + 1) % k][j] - p3[t][j] for j in range(3)]
+                    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+                    if na < 1e-12 or nb < 1e-12 or sum(x * y for x, y in zip(a, b)) / (na * nb) > math.cos(math.radians(15)):
+                        n += 1
+                        break
+            return n
+
+        if _kinks(mine) > _kinks(occt):
+            # name the grid points sitting in kinked polygons: they are ours to
+            # drop, and the caller rebuilds without them
+            named = set()
+            for poly, p3 in zip(polys, mine):
+                if _kinks([p3]):
+                    named.update(grid_of[i] for i in poly if i in grid_of)
+            if not named:
+                CLIP_STATS["more kinks than OCCT"] += 1
+                return None
+            return ("retry", named)
+        if slivers(mine) / len(mine) > slivers(occt) / max(len(occt), 1):
+            CLIP_STATS["more slivers than OCCT"] += 1
+            return None
+        CLIP_STATS["ok"] += 1
+        return ("ok", (refs, polys, cons))
+
+    for _attempt in range(8):
+        got = _build(m)
+        if got is None:
+            return None
+        if got[0] == "ok":
+            return got[1]
+        changed = False
+        for kind, tag in got[1]:
+            if kind == "inner":
+                if tag not in skip_inner:
+                    skip_inner.add(tag)
+                    changed = True
+                continue
+            c, k = tag
+            for j in ((c - 1) % N, c):
+                if m[j] > k - 1:
+                    m[j] = max(0, k - 1)
+                    changed = True
+        if not changed:
+            break
+    CLIP_STATS["more kinks than OCCT"] += 1
+    return None
+
+
+def _cdt_fill(xy, inner=()):
+    """Constrained Delaunay triangulation of ONE simple polygon given as its
+    vertices in order, plus optional interior points (indexed after the
+    polygon's). Returns counter-clockwise (i, j, k) index triples, or None
+    when the boundary cannot be recovered."""
+    n = len(xy)
+    if n < 3:
+        return None
+    try:
+        import numpy as _n
+        from scipy.spatial import Delaunay
+        from matplotlib.path import Path
+        pts = _n.asarray(list(xy) + list(inner), dtype=float)
+        # unit-size box: the strip can be thin in one direction
+        lo, span = pts.min(axis=0), _n.ptp(pts, axis=0)
+        span[span == 0] = 1.0
+        q = (pts - lo) / span.max()
+        dl = Delaunay(q)
+    except Exception:
+        return None
+    cons = [(k, (k + 1) % n) for k in range(n)]
+    tl = _recover_constraints([tuple(int(v) for v in t) for t in dl.simplices], q, cons)
+    if tl is None:
+        return None
+    path = Path(q[:n])
+    out, have = [], set()
+    for a, b, c in tl:
+        cen = (q[a] + q[b] + q[c]) / 3.0
+        if not path.contains_point(cen):
+            continue
+        if ((q[b][0] - q[a][0]) * (q[c][1] - q[a][1])
+                - (q[b][1] - q[a][1]) * (q[c][0] - q[a][0])) < 0:
+            a, c = c, a
+        out.append((int(a), int(b), int(c)))
+        for x, y in ((a, b), (b, c), (c, a)):
+            have.add((x, y) if x < y else (y, x))
+    for x, y in cons:
+        if ((x, y) if x < y else (y, x)) not in have:
+            return None
+    return out
 
 
 def _ruled_rows(face, tri, loc, params, rel_tol: float = 1e-3,
@@ -2356,6 +3574,15 @@ def _ruled_rows(face, tri, loc, params, rel_tol: float = 1e-3,
             side.append(i)              # on an end edge: a trimmed band
         else:
             RULED_STATS["boundary wanders"] += 1
+            # A rim that is not an iso-line is the normal state of a trimmed
+            # cone or cylinder, and those still have straight generatrices to
+            # build on. Not while planning/augmenting edges (edgealign wants
+            # this function's iso-line columns), and only in the natural
+            # reading: a transposed cone has no straight rows.
+            if params.wander_rims and aug is None and report is None:
+                return _wander_rows(face, tri, loc, params, us, vs,
+                                    max_rows=max_rows, snap_frac=snap_frac,
+                                    swap=swap)
             return None
 
     # A POLE is a legitimate ring of one point. A spherical cap is bounded by a
@@ -2647,7 +3874,166 @@ def _spans_along(evalf, t0, t1, deflection, angle_rad, samples=24):
     return n
 
 
-def _ladder(row_a, row_b, quads: bool = True, tol: float = 1e-9):
+class _Rows(list):
+    """Rows from the trimmed-rim paths, with the (su, sv) -- millimetres per
+    unit of the reading's u and v -- that their strips measure angles in. A
+    list subclass so every existing consumer is untouched."""
+    scale = (1.0, 1.0)
+
+
+def _rows_scale(face, swap):
+    sc = _uv_scales(face)
+    if sc is None:
+        return (1.0, 1.0)
+    return (sc[1], sc[0]) if swap else sc
+
+
+def _poly_quality(poly, su, sv) -> float:
+    """Smallest corner in degrees, measured at true scale in the rows' (u, v);
+    -1 for a polygon wound the wrong way or with a zero-length side."""
+    pts = [(e[3] * su, e[4] * sv) for e in poly]
+    k = len(pts)
+    a2 = 0.0
+    for i in range(k):
+        a2 += pts[i][0] * pts[(i + 1) % k][1] - pts[(i + 1) % k][0] * pts[i][1]
+    if a2 <= 0:
+        return -1.0
+    worst = 180.0
+    for i in range(k):
+        ax, ay = pts[i - 1]
+        bx, by = pts[i]
+        cx, cy = pts[(i + 1) % k]
+        ux, uy, wx, wy = ax - bx, ay - by, cx - bx, cy - by
+        nu, nw = math.hypot(ux, uy), math.hypot(wx, wy)
+        if nu < 1e-15 or nw < 1e-15:
+            return -1.0
+        c = max(-1.0, min(1.0, (ux * wx + uy * wy) / (nu * nw)))
+        worst = min(worst, math.degrees(math.acos(c)))
+    return worst
+
+
+def _zip_strip(row_a, row_b, quads, su, sv, eps, band: int = 6,
+               max_du=None):
+    """The strip between two rows, solved rather than walked.
+
+    Every triangulation of a strip between two monotone rows is a path of
+    steps -- advance the lower row, the upper row, or both at once as a quad
+    when they share a column -- so dynamic programming over (i, j) finds the
+    one whose WORST corner is largest, with every polygon the right way up.
+    That is what a u-ordered walk cannot promise: where a cut rim swoops down
+    to the ring (SKF pins), walking by u fans one node out to several rising
+    ones and stands a triangle on its head. Banded by the rows' keys, so a
+    long strip stays linear. Returns None when no step sequence is valid.
+    """
+    na, nb = len(row_a), len(row_b)
+    if na < 1 or nb < 1:
+        return None
+    # Visibility. A strip whose lower row CLIMBS (the clipped-ring staircase)
+    # can have a diagonal that is wound the right way and still reaches across
+    # the climb into the cells below -- an overlap no orientation test sees
+    # (SKF pin 375 came out 3.4% over its true area). So every edge joining
+    # the two rows must not touch either row anywhere but at its own ends.
+    pa = [(e[3] * su, e[4] * sv) for e in row_a]
+    pb = [(e[3] * su, e[4] * sv) for e in row_b]
+    ua = [e[3] for e in row_a]
+    ub = [e[3] for e in row_b]
+
+    def _blocked(i, j):
+        # An edge across the strip may not step further round the axis than
+        # the deviation allows: the angles are judged in flattened (u, v), and
+        # a triangle that looks fine there can be a chord across 95 degrees of
+        # a 9 mm pin -- 3 mm inside the surface (SKF pin 375, 3.4% too much
+        # area). `max_du` is the same step that sizes the columns.
+        if max_du is not None and abs(ua[i] - ub[j]) > max_du:
+            return True
+        p, q = pa[i], pb[j]
+        u0, u1 = min(ua[i], ub[j]), max(ua[i], ub[j])
+        for pts, uu, skip in ((pa, ua, i), (pb, ub, j)):
+            k0 = max(0, bisect.bisect_left(uu, u0) - 1)
+            k1 = min(len(pts) - 1, bisect.bisect_right(uu, u1) + 1)
+            for k in range(k0, k1):
+                if k == skip or k + 1 == skip:
+                    continue
+                if _seg_touches(p, q, pts[k], pts[k + 1]):
+                    return True
+        return False
+
+    seen_edge = {}
+
+    def blocked(i, j):
+        got = seen_edge.get((i, j))
+        if got is None:
+            got = seen_edge[(i, j)] = _blocked(i, j)
+        return got
+
+    kb = [e[2] for e in row_b]
+    lo, hi = [], []
+    for i in range(na):
+        k0 = row_a[max(0, i - band)][2]
+        k1 = row_a[min(na - 1, i + band)][2]
+        lo.append(max(0, bisect.bisect_left(kb, k0) - band))
+        hi.append(min(nb - 1, bisect.bisect_right(kb, k1) + band))
+    lo[0], hi[-1] = 0, nb - 1
+    best = {(0, 0): (1e9, None, None)}
+    for i in range(na):
+        for j in range(lo[i], hi[i] + 1):
+            cur = best.get((i, j))
+            if cur is None:
+                continue
+            sc = cur[0]
+            steps = []
+            if i < na - 1 and not blocked(i + 1, j):
+                steps.append(((i + 1, j), (row_a[i], row_a[i + 1], row_b[j])))
+            if j < nb - 1 and not blocked(i, j + 1):
+                steps.append(((i, j + 1), (row_a[i], row_b[j + 1], row_b[j])))
+            if (quads and i < na - 1 and j < nb - 1
+                    and abs(row_a[i + 1][2] - row_b[j + 1][2]) <= eps
+                    and not blocked(i + 1, j + 1)):
+                steps.append(((i + 1, j + 1),
+                              (row_a[i], row_a[i + 1], row_b[j + 1], row_b[j])))
+            for nxt, poly in steps:
+                q = _poly_quality(poly, su, sv)
+                if q < 0:
+                    continue
+                v = min(sc, q)
+                old = best.get(nxt)
+                if (old is None or v > old[0] + 1e-9
+                        or (abs(v - old[0]) <= 1e-9 and len(poly) == 4)):
+                    best[nxt] = (v, (i, j), poly)
+    end = best.get((na - 1, nb - 1))
+    if end is None:
+        return None
+    out, st = [], (na - 1, nb - 1)
+    while st != (0, 0):
+        _v, prev, poly = best[st]
+        out.append(poly)
+        st = prev
+    out.reverse()
+    return out
+
+
+def _is_wander(rows) -> bool:
+    """Rows from _wander_rows / _patch_rows: their rim entries carry their
+    own v (a ref entry with a third element)."""
+    try:
+        e = rows[0][1][0]
+        return len(e) > 2 and e[1] is not None
+    except (IndexError, TypeError):
+        return False
+
+
+def _ccw(tri) -> float:
+    """Signed area (x2) of a ladder triangle in its rows' (u, v), from the
+    entries' 4th/5th elements; +1 when the entries carry no position."""
+    try:
+        (ax, ay), (bx, by), (cx, cy) = ((e[3], e[4]) for e in tri)
+    except (IndexError, ValueError):
+        return 1.0
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _ladder(row_a, row_b, quads: bool = True, tol: float = 1e-9,
+            guard: bool = False, scale=(1.0, 1.0)):
     """Triangle strip between two rows of (index, normal, u).
 
     Advance by the PARAMETER u, not by index position: that is what puts an
@@ -2685,13 +4071,55 @@ def _ladder(row_a, row_b, quads: bool = True, tol: float = 1e-9):
             out.append((row_a[i], row_a[i + 1], row_b[j + 1], row_b[j]))
             i += 1
             j += 1
-        elif ua <= ub:
-            out.append((row_a[i], row_a[i + 1], row_b[j]))
+            continue
+        step_a = (row_a[i], row_a[i + 1], row_b[j])
+        step_b = (row_a[i], row_b[j + 1], row_b[j])
+        take_a = ua <= ub
+        # Rows that bend hard (a cut rim swooping down to within 2 mm of the
+        # ring, SKF pins) can make the u-ordered step stand a triangle on its
+        # head -- folded. Take the other diagonal when it is the one that is
+        # the right way up. Only for the trimmed-rim paths; the plain ruled
+        # grid keeps its exact old behaviour.
+        if guard:
+            if take_a and _ccw(step_a) <= 0 < _ccw(step_b):
+                take_a = False
+            elif not take_a and _ccw(step_b) <= 0 < _ccw(step_a):
+                take_a = True
+        if take_a:
+            out.append(step_a)
             i += 1
         else:
-            out.append((row_a[i], row_b[j + 1], row_b[j]))
+            out.append(step_b)
             j += 1
+    if guard and out:
+        # A walked strip with a fold or a sliver is re-solved: Benn renders
+        # in Blender, and a corner under 5 degrees or over 160 shades as a dark
+        # spot. The walk is kept when it is clean -- it is the regular one.
+        su, sv = scale
+        walk = min(_poly_quality(p, su, sv) for p in out)
+        if walk < 5.0 or any(_max_corner(p, su, sv) > 160.0 for p in out):
+            z = _zip_strip(row_a, row_b, quads, su, sv, eps)
+            if z is not None and z and min(
+                    _poly_quality(p, su, sv) for p in z) > walk:
+                return z
     return out
+
+
+def _max_corner(poly, su, sv) -> float:
+    pts = [(e[3] * su, e[4] * sv) for e in poly]
+    k = len(pts)
+    worst = 0.0
+    for i in range(k):
+        ax, ay = pts[i - 1]
+        bx, by = pts[i]
+        cx, cy = pts[(i + 1) % k]
+        ux, uy, wx, wy = ax - bx, ay - by, cx - bx, cy - by
+        nu, nw = math.hypot(ux, uy), math.hypot(wx, wy)
+        if nu < 1e-15 or nw < 1e-15:
+            return 180.0
+        c = max(-1.0, min(1.0, (ux * wx + uy * wy) / (nu * nw)))
+        worst = max(worst, math.degrees(math.acos(c)))
+    return worst
 
 
 def _flip_toward_axis(tris, uv, max_passes: int = 4, sa=None, max_sag=None):
@@ -3238,7 +4666,55 @@ LAST_GRID_SCORE = [0.0]
 LAST_FACE_PATHS = {}
 
 
-def _max_chord_sag(polys_uv, sa, limit=None, swap=False):
+def _rim_segments(rows) -> set:
+    """Boundary segments of rows from `_wander_rows`, keyed as the probes key
+    edges, so `_max_chord_sag` can leave them out.
+
+    A cut rim's segments are OCCT's own edge discretisation, identical in every
+    candidate for the face, and they are not iso-lines -- so the UV midpoint
+    that `_max_chord_sag` measures from is not on the edge's curve, and the
+    metric reports sag that is not there. On face 302 of the SKF housing it put
+    the rim at 0.346 mm against 0.3 asked and threw out a grid whose own edges
+    were all inside tolerance. Ordinary ruled rows (rims at one v) return
+    nothing: their rim midpoints ARE on the circle, and nothing changes there.
+    """
+    out = set()
+    if not rows or not rows[0][1]:
+        return out
+    first = rows[0][1][0]
+    if not (len(first) > 2 and first[1] is not None):
+        return out
+    for _rv, row in (rows[0], rows[-1]):
+        pts = [(u, rest[0]) for u, item, *rest in row]
+        for a, b in zip(pts, pts[1:]):
+            out.add((a, b) if a <= b else (b, a))
+    # the two SIDES of a four-sided patch are OCCT's edges too (fin walls,
+    # B-splines): consecutive rows' end entries, where both are real nodes
+    for end in (0, -1):
+        for (_r1, ra), (_r2, rb) in zip(rows, rows[1:]):
+            ea, eb = ra[end], rb[end]
+            if ea[1] is None or eb[1] is None or len(ea) < 3 or len(eb) < 3:
+                continue
+            a, b = (ea[0], ea[2]), (eb[0], eb[2])
+            out.add((a, b) if a <= b else (b, a))
+    return out
+
+
+def _probe_rows(rows):
+    """Rows as ladder input for the probes: (None, None, key, u, v), where
+    key is what the ladder advances by -- u, or a patch's own position along
+    the row -- and (u, v) is where the point really is."""
+    probe = []
+    for rv, row in rows:
+        pr = []
+        for u, item, *rest in row:
+            v = rest[0] if rest else rv
+            pr.append((None, None, rest[1] if len(rest) > 1 else u, u, v))
+        probe.append(pr)
+    return probe
+
+
+def _max_chord_sag(polys_uv, sa, limit=None, swap=False, skip=None):
     """Largest gap between an edge's chord and the surface it should follow.
 
     Checking VERTICES proves nothing: every vertex is on the surface by
@@ -3265,6 +4741,8 @@ def _max_chord_sag(polys_uv, sa, limit=None, swap=False):
             if key in seen:
                 continue
             seen.add(key)
+            if skip and key in skip:
+                continue
             if swap:
                 a, b = (a[1], a[0]), (b[1], b[0])
             try:
@@ -3303,16 +4781,16 @@ def _uv_scales(face):
 
 def _rows_candidate(rows, params, swap, su, sv):
     """(polys in uv, iso fraction) for what `rows` would emit."""
-    probe = []
-    for rv, row in rows:
-        probe.append([(None, None, u, (rest[0] if rest else rv))
-                      for u, item, *rest in row])
+    probe = _probe_rows(rows)
+    guard = _is_wander(rows)
     uvp, scaled = [], []
     for r in range(len(probe) - 1):
-        for poly in _ladder(probe[r], probe[r + 1], params.quads):
-            uvp.append([(e[2], e[3]) for e in poly])
+        for poly in _ladder(probe[r], probe[r + 1], params.quads,
+                            guard=guard,
+                            scale=getattr(rows, "scale", (1.0, 1.0))):
+            uvp.append([(e[3], e[4]) for e in poly])
             a, b = (sv, su) if swap else (su, sv)
-            scaled.append([(e[2] * a, e[3] * b) for e in poly])
+            scaled.append([(e[3] * a, e[4] * b) for e in poly])
     if not uvp:
         return None
     return uvp, _iso_fraction(scaled)
@@ -3348,8 +4826,8 @@ def _best_rows(face, tri, loc, params, aug):
         got = _rows_candidate(rows, params, swap, sc[0], sc[1])
         if got is None:
             continue
-        if _max_chord_sag(got[0], sa, limit=params.deflection,
-                          swap=swap) <= params.deflection:
+        if _max_chord_sag(got[0], sa, limit=params.deflection, swap=swap,
+                          skip=_rim_segments(rows)) <= params.deflection:
             return rows, swap
     if fallback is None:
         return None, False
@@ -3424,6 +4902,85 @@ def _shape_penalty(polys, limit=4.0):
     return bad / len(polys)
 
 
+LAST_KINKS = [0, 0]      # (grid, plain) kink counts from the last _grid_wins
+
+
+def _kinks(polys3d, max_deg: float = 160.0, min_deg: float = 5.0) -> int:
+    """Polygons that bend a shading normal: a corner over `max_deg` (a vertex
+    almost ON the opposite edge -- the "dark spot" Benn sees in renders) or
+    under `min_deg` (a needle). In 3D, so the angles are the real ones."""
+    hi, lo = math.cos(math.radians(max_deg)), math.cos(math.radians(min_deg))
+    n = 0
+    for poly in polys3d:
+        k = len(poly)
+        for i in range(k):
+            ax, ay, az = poly[i - 1]
+            bx, by, bz = poly[i]
+            cx, cy, cz = poly[(i + 1) % k]
+            ux, uy, uz = ax - bx, ay - by, az - bz
+            wx, wy, wz = cx - bx, cy - by, cz - bz
+            nu = math.sqrt(ux * ux + uy * uy + uz * uz)
+            nw = math.sqrt(wx * wx + wy * wy + wz * wz)
+            if nu < 1e-12 or nw < 1e-12:
+                n += 1
+                break
+            c = (ux * wx + uy * wy + uz * wz) / (nu * nw)
+            if c < hi or c > lo:
+                n += 1
+                break
+    return n
+
+
+def _must_ladder(face, params) -> bool:
+    """Is this face a FILLET, which always gets its ladder? A blend by
+    `_fillet_of` (small, steady radius, long against wide) -- but not a FULL
+    cylinder: a pin or a hole is not a blend, and a tall one is exactly where
+    OCCT's long strips beat a forced grid."""
+    fl = _fillet_of(face)
+    if fl is None:
+        return False
+    r, along, across = fl
+    if r > params.fillet_max_r or along < 2.0 * across:
+        return False
+    try:
+        sa = BRepAdaptor_Surface(face)
+        if sa.GetType() == GeomAbs_SurfaceType.GeomAbs_Cylinder:
+            u0, u1, _v0, _v1 = BRepTools.UVBounds_s(face)
+            if u1 - u0 >= 2.0 * math.pi - 1e-6:
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _sliver_share(polys, min_deg: float = 15.0) -> float:
+    """Share of polygons with a corner sharper than `min_deg`, in scaled UV.
+
+    A long rectangle is NOT a sliver -- every corner is 90 degrees, and a
+    strip of them shades cleanly -- while a long triangle is. Elongation alone
+    (`_shape_penalty`) cannot tell the two apart; the smallest angle can.
+    """
+    if not polys:
+        return 1.0
+    lim = math.cos(math.radians(min_deg))
+    bad = 0
+    for poly in polys:
+        k = len(poly)
+        for i in range(k):
+            ax, ay = poly[i - 1]
+            bx, by = poly[i]
+            cx, cy = poly[(i + 1) % k]
+            ux, uy, wx, wy = ax - bx, ay - by, cx - bx, cy - by
+            nu, nw = math.hypot(ux, uy), math.hypot(wx, wy)
+            if nu < 1e-15 or nw < 1e-15:
+                bad += 1
+                break
+            if (ux * wx + uy * wy) / (nu * nw) > lim:
+                bad += 1
+                break
+    return bad / len(polys)
+
+
 def _iso_fraction(polys, tol_deg: float = 8.0) -> float:
     """Share of polygon edges running along a u or v iso-line.
 
@@ -3488,18 +5045,16 @@ def _grid_wins(face, tri, rows, params, uvx, margin: float = 0.02,
     if su <= 0 or sv <= 0:
         return True
 
-    probe = []
-    for rv, row in rows:
-        pr = []
-        for u, item, *rest in row:
-            pr.append((None, None, u, rest[0] if rest else rv))
-        probe.append(pr)
+    probe = _probe_rows(rows)
+    guard = _is_wander(rows)
     a_polys = []
     a_uv = []
     for r in range(len(probe) - 1):
-        for poly in _ladder(probe[r], probe[r + 1], params.quads):
-            a_polys.append([(e[2] * su, e[3] * sv) for e in poly])
-            a_uv.append([(e[2], e[3]) for e in poly])
+        for poly in _ladder(probe[r], probe[r + 1], params.quads,
+                            guard=guard,
+                            scale=getattr(rows, "scale", (1.0, 1.0))):
+            a_polys.append([(e[3] * su, e[4] * sv) for e in poly])
+            a_uv.append([(e[3], e[4]) for e in poly])
     if not a_polys:
         return False
 
@@ -3508,8 +5063,8 @@ def _grid_wins(face, tri, rows, params, uvx, margin: float = 0.02,
     # tidy its edges look. This is what was carving valleys into fillets and
     # spheres.
     if params.deflection > 0:
-        if _max_chord_sag(a_uv, sa, limit=params.deflection,
-                          swap=swap) > params.deflection:
+        if _max_chord_sag(a_uv, sa, limit=params.deflection, swap=swap,
+                          skip=_rim_segments(rows)) > params.deflection:
             AUTO_GRID_STATS["plain (grid sags)"] += 1
             return False
 
@@ -3532,6 +5087,58 @@ def _grid_wins(face, tri, rows, params, uvx, margin: float = 0.02,
             b_polys.append([(uvs[i][0] * su, uvs[i][1] * sv) for i in t])
         except KeyError:
             return True
+
+    # Hard gate, like the sag one: never ADD a kink. Benn renders in Blender,
+    # and a vertex sitting almost on an unrelated edge -- a corner near 180
+    # degrees -- or a needle bends the interpolated normal into a small dark
+    # spot; that is what the old erratic meshes did on organic faces. Counted
+    # in 3D, on this face only: the grid may not have more such polygons
+    # than OCCT's own mesh of it, whatever its score.
+    try:
+        def _val(u, v):
+            p = sa.Value(v, u) if swap else sa.Value(u, v)
+            return (p.X(), p.Y(), p.Z())
+        cache3 = {}
+        a3 = [[cache3.setdefault(q, _val(*q)) for q in poly] for poly in a_uv]
+        b3 = []
+        for t in plain:
+            pts = []
+            for i in t:
+                nd = tri.Node(i) if isinstance(i, int) and i <= tri.NbNodes() else None
+                pts.append((nd.X(), nd.Y(), nd.Z()) if nd is not None
+                           else _val(*uvs[i]))
+            b3.append(pts)
+        ka, kb = _kinks(a3), _kinks(b3)
+        LAST_KINKS[0], LAST_KINKS[1] = ka, kb
+        if ka > kb:
+            AUTO_GRID_STATS["plain (grid adds kinks)"] += 1
+            return False
+    except Exception:
+        pass
+
+    # Benn, 2026-12-17: "the fillets have to always be properly topologized,
+    # like ladders, regular and with rectangular quads, always." So a blend
+    # does not have to WIN against OCCT -- only to pass the sag gate above.
+    # The score was there because forcing the grid made some faces worse;
+    # every measured case of that was a tall plain cylinder, never a blend.
+    if _must_ladder(face, params):
+        AUTO_GRID_STATS["grid (fillet)"] += 1
+        LAST_RULED_SCORE[0], LAST_RULED_SCORE[1] = 1.0, 0.0
+        return True
+
+    # A four-sided patch (see _patch_rows) follows its own SIDES, which on a
+    # fin strip are slanted against u and v -- no mesh of it can score on
+    # iso-alignment, while OCCT's diagonals, once _flip_toward_axis has turned
+    # them toward u = const, do. Measured on SKF body 14 face 470: 3 clean
+    # quads lost 0.37 to 0.45 against six triangles, one of them 3,567:1.
+    # Judge a patch on what the eye sees instead: the share of slivers.
+    if any(len(e) > 3 for _rv, row in rows[:1] for e in row):
+        a = 1.0 - _sliver_share(a_polys)
+        b = 1.0 - _sliver_share(b_polys)
+        LAST_RULED_SCORE[0] = a
+        LAST_RULED_SCORE[1] = b
+        AUTO_GRID_STATS["patch" if a >= b - margin else "plain (patch)"] += 1
+        return a >= b - margin
 
     w = min(1.0, max(0.0, float(getattr(params, "grid_bias", 0.5))))
     a = w * _iso_fraction(a_polys) + (1.0 - w) * _regularity(a_polys)
@@ -5046,16 +6653,30 @@ def _cone_fan(face, tri, loc, params):
             degen += 1
         elif not BRep_Tool.IsClosed_s(e, face):
             real.append(e)
-    if degen < 1 or len(real) != 1:
+    # The rim may come as SEVERAL edges -- two half circles is common (SKF
+    # housing faces 388/391, drill points). Requiring exactly one sent those to
+    # OCCT, whose mesh there holds zero-area triangles (three collinear nodes
+    # down a generatrix). All rim nodes lie on one circle, checked below, so
+    # sorting them by u puts them in angular order whatever the edge split.
+    if degen < 1 or not real:
         CONE_STATS["not an apex cap"] += 1
         return None
-
-    poly = BRep_Tool.PolygonOnTriangulation_s(real[0], tri, loc)
-    if poly is None:
-        CONE_STATS["no boundary polygon"] += 1
+    if not tri.HasUVNodes():
+        CONE_STATS["no uv"] += 1
         return None
-    idx = [poly.Nodes().Value(i) for i in range(1, poly.Nodes().Length() + 1)]
-    if not tri.HasUVNodes() or len(idx) < 4:
+    idx, got = [], set()
+    for e in real:
+        poly = BRep_Tool.PolygonOnTriangulation_s(e, tri, loc)
+        if poly is None:
+            CONE_STATS["no boundary polygon"] += 1
+            return None
+        for i in range(1, poly.Nodes().Length() + 1):
+            r = poly.Nodes().Value(i)
+            if r not in got:
+                got.add(r)
+                idx.append(r)
+    idx.sort(key=lambda r: tri.UVNode(r).X())
+    if len(idx) < 4:
         CONE_STATS["no uv"] += 1
         return None
     uv = {}
@@ -5912,6 +7533,31 @@ def _all_crossing(edges, XY, p, q):
     m = (s1 != 0) & (s2 != 0) & (s3 != 0) & (s4 != 0) & (s1 != s2) & (s3 != s4)
     hit = np.nonzero(m)[0]
     return [keys[i] for i in hit]
+
+
+def _seg_touches(p, q, a, b) -> bool:
+    """True when segment pq meets segment ab anywhere except at a SHARED
+    endpoint: a proper crossing, or one segment's end lying on the other."""
+    if p == a or p == b or q == a or q == b:
+        shared = True
+    else:
+        shared = False
+
+    def o(u, v, w):
+        d = ((v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0]))
+        return 1 if d > 1e-15 else (-1 if d < -1e-15 else 0)
+
+    def on(u, v, w):        # w on segment uv (collinear assumed)
+        return (min(u[0], v[0]) - 1e-12 <= w[0] <= max(u[0], v[0]) + 1e-12
+                and min(u[1], v[1]) - 1e-12 <= w[1] <= max(u[1], v[1]) + 1e-12)
+
+    o1, o2, o3, o4 = o(p, q, a), o(p, q, b), o(a, b, p), o(a, b, q)
+    if o1 != o2 and o3 != o4 and 0 not in (o1, o2, o3, o4):
+        return True
+    if shared:
+        return False
+    return ((o1 == 0 and on(p, q, a)) or (o2 == 0 and on(p, q, b))
+            or (o3 == 0 and on(a, b, p)) or (o4 == 0 and on(a, b, q)))
 
 
 def _seg_properly_crosses(p, q, a, b) -> bool:

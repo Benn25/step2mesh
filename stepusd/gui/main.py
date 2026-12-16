@@ -498,39 +498,14 @@ class MainWindow(QMainWindow):
         f.addRow("", self.c_fine)
         f.addRow(QLabel("Max normal deviation"), self.s_angle)
         f.addRow(QLabel("Min edge length (0=auto)"), self.s_min)
-        self.c_structured = QCheckBox("Axis-aligned grid on cylinders/cones")
-        self.c_structured.setChecked(True)
-        self.c_structured.setToolTip(
-            "Rebuild cylindrical and conical faces as a ruled grid whose edges "
-            "run along the axis, instead of OCCT's unstructured triangulation.")
-        f.addRow(self.c_structured)
-        self.c_autogrid = QCheckBox("    └ decide per face (recommended)")
-        self.c_autogrid.setChecked(True)
-        self.c_autogrid.setToolTip(
-            "Decide per FACE which mesher to use, instead of forcing one "
-            "choice on the whole part. Covers both the axis-aligned grid and "
-            "the iso-line path: each candidate is built, scored on how closely "
-            "its topology follows the surface's own UV grid AND on element "
-            "shape, and the best is kept. A tall plain cylinder is already "
-            "perfect in OCCT's hands; short bands and fillets are not.")
-        f.addRow(self.c_autogrid)
-        self.s_bias = LinSlider(0.0, 100.0, 50.0, decimals=0, suffix=" % UV",
-                                step=5.0)
-        self.s_bias.setToolTip(
-            "How the per-face choice is judged. 100% = only how closely "
-            "the mesh follows the surface's UV grid. 0% = only how regular "
-            "the faces are in shape and size. The right balance is not "
-            "universal; it depends on the part.")
-        f.addRow(QLabel("    └ UV vs regularity"), self.s_bias)
-        self.c_iso = QCheckBox("Follow iso-lines on trimmed faces")
-        self.c_iso.setChecked(False)
-        self.c_iso.setToolTip(
-            "Re-mesh trimmed cylinders, cones, TORI (fillets) and spheres so "
-            "their edges follow the surface iso-lines: the interior is laid "
-            "out as a regular grid of quads and only the rim is fitted to the "
-            "trim. Costs some time; every rebuilt face is proved "
-            "sound before use, so it cannot break the watertight guarantee.")
-        f.addRow(self.c_iso)
+        # No "Axis-aligned grid", "decide per face", "UV vs regularity" or
+        # "Follow iso-lines" any more. Benn, 2026-12-17: "the goal is to get
+        # rid of the clicky option ... if we can have a clean result each
+        # time, this option shouldnt be needed". Structured meshing is always
+        # on and decided per face; the iso-line path stays off (measured worse,
+        # and the trimmed-rim grids now cover the faces it was meant for).
+        # MeshParams keeps the fields -- the fallback cascade and the CLI
+        # still switch them.
         self.c_quads = QCheckBox("Quads where possible")
         self.c_quads.setChecked(True)
         self.c_quads.setToolTip(
@@ -578,14 +553,10 @@ class MainWindow(QMainWindow):
         f.addRow(self.b_apply_all)
         outer.addWidget(g)
 
-        for w_ in (self.s_defl, self.s_angle, self.s_min, self.s_aspect,
-                   self.s_bias):
+        for w_ in (self.s_defl, self.s_angle, self.s_min, self.s_aspect):
             w_.changed.connect(self._param_changed)
         self.c_relative.toggled.connect(self._param_changed)
-        self.c_structured.toggled.connect(self._param_changed)
         self.c_quads.toggled.connect(self._param_changed)
-        self.c_autogrid.toggled.connect(self._param_changed)
-        self.c_iso.toggled.connect(self._param_changed)
 
         g2 = QGroupBox("Display")
         f2 = QFormLayout(g2)
@@ -979,9 +950,7 @@ class MainWindow(QMainWindow):
         """Disable the controls that would queue work against a document that
         is still loading."""
         for wdg in (self.s_defl, self.s_angle, self.s_min, self.c_relative,
-                    self.c_structured, self.s_aspect, self.c_quads,
-                    self.c_iso, self.c_autogrid,
-                    self.b_apply):
+                    self.s_aspect, self.c_quads, self.b_apply):
             wdg.setEnabled(not busy)
 
     def _load_failed(self, msg):
@@ -1319,13 +1288,8 @@ class MainWindow(QMainWindow):
                           angle_deg=self.s_angle.value(),
                           min_size=(mn if mn > 0 else -1.0),
                           relative=self.c_relative.isChecked(),
-                          structured=self.c_structured.isChecked(),
                           grid_aspect=self.s_aspect.value(),
-                          quads=self.c_quads.isChecked(),
-                          lattice=self.c_iso.isChecked(),
-                          grid_trim=self.c_iso.isChecked(),
-                          auto_grid=self.c_autogrid.isChecked(),
-                          grid_bias=self.s_bias.value() / 100.0)
+                          quads=self.c_quads.isChecked())
 
     def _preset(self, name):
         for p in self.presets:
@@ -1359,11 +1323,8 @@ class MainWindow(QMainWindow):
         out = replace(base, deflection=pr["deflection"], angle_deg=pr["angle"])
         if pr.get("quads") is not None:
             out = replace(out, quads=bool(pr["quads"]))
-        if pr.get("grid") is not None:
-            out = replace(out, structured=bool(pr["grid"]))
-        if pr.get("iso") is not None:
-            out = replace(out, lattice=bool(pr["iso"]),
-                          grid_trim=bool(pr["iso"]))
+        # a preset's old "grid" / "iso" flags are ignored: structured meshing
+        # is no longer optional (see the quality panel)
         return self._with_cuts(self._as_mm(out, proto, bi), proto, bi)
 
     def _with_cuts(self, q, proto, bi):
@@ -2720,11 +2681,7 @@ class MainWindow(QMainWindow):
             self.s_min.set_value(max(q.min_size, 0.0))
             self.s_aspect.set_value(q.grid_aspect)
             self.c_relative.setChecked(q.relative)
-            self.c_structured.setChecked(q.structured)
-            self.c_autogrid.setChecked(q.auto_grid)
-            self.s_bias.set_value(q.grid_bias * 100.0)
             self.c_quads.setChecked(q.quads)
-            self.c_iso.setChecked(q.lattice)
         finally:
             self._loading_panel = False
 

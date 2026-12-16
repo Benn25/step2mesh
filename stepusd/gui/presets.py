@@ -95,6 +95,10 @@ class PresetDialog(QDialog):
         self.table.setHorizontalHeaderLabels(
             ["Name", "Max surface deviation (mm)", "Max normal deviation (°)",
              "Quads", "Axis grid", "Iso lines", "Colour"])
+        # "Axis grid" / "Iso lines" are no longer choices (structured meshing
+        # is always on); the columns stay, hidden, so a saved file round-trips
+        self.table.setColumnHidden(4, True)
+        self.table.setColumnHidden(5, True)
         self.table.cellDoubleClicked.connect(self._pick_color)
         self.table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.Stretch)
